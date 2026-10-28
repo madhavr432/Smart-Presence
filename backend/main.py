@@ -90,7 +90,7 @@ def start_session(assignment_id: int, payload=Depends(jwt_auth)):
         qr.add_data(token)
         qr.make()
         img = qr.make_image()
-        img.save(QR_DIR/f"qr_{token}.png")
+        img.save(QR_DIR/f"qr_{token}.png") # type: ignore
         return {"message": "session created",
                 'session_key': token
                 }
@@ -205,7 +205,7 @@ def login(request: LoginRequest):
             if check == False:
                 return {"Invalid email or password"}
             payload = {"faculty_id": result[0], "role": "faculty"}
-            token = jwt.encode(payload, SECRET_KEY, ALGORITHM)
+            token = jwt.encode(payload, SECRET_KEY, ALGORITHM) # type: ignore
             return {
                 "message": "welcome to faculty login page",
                 "faculty_id": result[0],
@@ -228,7 +228,7 @@ def login(request: LoginRequest):
             if check == False:
                 return {"Invalid login ID or password"}
             payload = {"enrollment_no": result[0], "role": "student"}
-            token = jwt.encode(payload, SECRET_KEY, ALGORITHM)
+            token = jwt.encode(payload, SECRET_KEY, ALGORITHM) # type: ignore
             return {
                 "message": "welcome to student login page",
                 "enrollment_no": result[0],
