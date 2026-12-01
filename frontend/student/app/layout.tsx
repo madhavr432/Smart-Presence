@@ -6,6 +6,12 @@ export const metadata: Metadata = {
   title: 'Smart Presence | Student Attendance',
   description: 'Track class attendance, check in securely, and stay on top of your timetable with Smart Presence.',
   generator: 'v0.app',
+  manifest: '/manifest.webmanifest',
+  appleWebApp: {
+    capable: true,
+    statusBarStyle: 'default',
+    title: 'Smart Presence',
+  },
   icons: {
     icon: [
       {

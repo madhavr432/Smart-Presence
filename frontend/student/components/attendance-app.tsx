@@ -1,12 +1,15 @@
 "use client"
 
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react"
+import jsQR from "jsqr"
 import {
   Activity,
   ArrowDown,
   ArrowUpRight,
   BookOpen,
   CalendarDays,
+  Camera,
+  CameraOff,
   Check,
   ChevronDown,
   ChevronRight,
@@ -636,11 +639,260 @@ function Scanner({
   const [result, setResult] = useState<MarkResponse | null>(null)
   const [error, setError] = useState("")
 
+  const [cameraActive, setCameraActive] = useState(false)
+  const [cameraStatus, setCameraStatus] = useState<"idle" | "starting" | "scanning" | "error">("idle")
+  const [cameraError, setCameraError] = useState("")
+  const [scannedFlash, setScannedFlash] = useState(false)
+  const [scanNotice, setScanNotice] = useState("")
+
+  const videoRef = useRef<HTMLVideoElement | null>(null)
+  const canvasRef = useRef<HTMLCanvasElement | null>(null)
+  const streamRef = useRef<MediaStream | null>(null)
+  const rafRef = useRef<number | null>(null)
+  const mountedRef = useRef(true)
+  const requestIdRef = useRef(0)
+  const flashTimeoutRef = useRef<number | null>(null)
+  const proximityRef = useRef(proximity)
+  const biometricRef = useRef(biometric)
+
+  useEffect(() => {
+    proximityRef.current = proximity
+  }, [proximity])
+
+  useEffect(() => {
+    biometricRef.current = biometric
+  }, [biometric])
+
   const readyToSubmit = Boolean(token.trim()) && proximity && biometric
+
+  const stopCamera = useCallback((nextStatus: "idle" | "error" = "idle") => {
+    requestIdRef.current += 1
+    if (rafRef.current !== null) {
+      window.cancelAnimationFrame(rafRef.current)
+      rafRef.current = null
+    }
+    if (streamRef.current) {
+      for (const track of streamRef.current.getTracks()) {
+        track.stop()
+      }
+      streamRef.current = null
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null
+    }
+    setCameraActive(false)
+    setCameraStatus(nextStatus)
+  }, [])
+
+  const submitToken = useCallback(
+    async (rawToken: string) => {
+      const trimmed = rawToken.trim()
+      if (!trimmed) return
+      if (!proximityRef.current) {
+        setError("BLE classroom proximity is required before submitting.")
+        return
+      }
+      if (!biometricRef.current) {
+        setError("Biometric confirmation is required before submitting.")
+        return
+      }
+      setLoading(true)
+      setResult(null)
+      setError("")
+      try {
+        const response = await markAttendance(trimmed, accessToken, demoMode)
+        if (!mountedRef.current) return
+        setResult(response)
+        if (response.status === 200) {
+          await onAttendanceMarked()
+        }
+      } catch (caught) {
+        if (!mountedRef.current) return
+        if (caught instanceof ApiError && caught.status === 401) {
+          onSessionExpired()
+          return
+        }
+        setError(caught instanceof Error ? caught.message : "Unable to mark attendance")
+      } finally {
+        if (mountedRef.current) {
+          setLoading(false)
+        }
+      }
+    },
+    [accessToken, demoMode, onAttendanceMarked, onSessionExpired]
+  )
+
+  const startCamera = useCallback(async () => {
+    const requestId = ++requestIdRef.current
+    if (rafRef.current !== null) {
+      window.cancelAnimationFrame(rafRef.current)
+      rafRef.current = null
+    }
+    if (streamRef.current) {
+      for (const track of streamRef.current.getTracks()) {
+        track.stop()
+      }
+      streamRef.current = null
+    }
+
+    setCameraError("")
+    setScanNotice("")
+
+    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+      setCameraActive(false)
+      setCameraStatus("error")
+      setCameraError("Camera access requires HTTPS (or localhost). You can still paste the session token below.")
+      return
+    }
+
+    setCameraStatus("starting")
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: "environment" } },
+        audio: false,
+      })
+
+      if (!mountedRef.current || requestId !== requestIdRef.current) {
+        for (const track of stream.getTracks()) {
+          track.stop()
+        }
+        return
+      }
+
+      const video = videoRef.current
+      if (!video) {
+        for (const track of stream.getTracks()) {
+          track.stop()
+        }
+        setCameraActive(false)
+        setCameraStatus("error")
+        setCameraError("Camera preview could not be initialized. You can still paste the session token below.")
+        return
+      }
+
+      streamRef.current = stream
+      video.srcObject = stream
+      await video.play()
+
+      if (!mountedRef.current || requestId !== requestIdRef.current) {
+        for (const track of stream.getTracks()) {
+          track.stop()
+        }
+        if (streamRef.current === stream) {
+          streamRef.current = null
+        }
+        return
+      }
+
+      setCameraActive(true)
+      setCameraStatus("scanning")
+
+      const scanFrame = () => {
+        if (!mountedRef.current || requestId !== requestIdRef.current) {
+          return
+        }
+        const activeVideo = videoRef.current
+        const canvas = canvasRef.current
+        if (!activeVideo || !canvas) {
+          rafRef.current = window.requestAnimationFrame(scanFrame)
+          return
+        }
+
+        if (
+          activeVideo.readyState >= activeVideo.HAVE_ENOUGH_DATA &&
+          activeVideo.videoWidth > 0 &&
+          activeVideo.videoHeight > 0
+        ) {
+          const width = activeVideo.videoWidth
+          const height = activeVideo.videoHeight
+          if (canvas.width !== width) canvas.width = width
+          if (canvas.height !== height) canvas.height = height
+          const ctx = canvas.getContext("2d", { willReadFrequently: true })
+          if (ctx) {
+            ctx.drawImage(activeVideo, 0, 0, width, height)
+            const imageData = ctx.getImageData(0, 0, width, height)
+            const code = jsQR(imageData.data, width, height, { inversionAttempts: "dontInvert" })
+            const decoded = code?.data.trim()
+            if (decoded) {
+              setToken(decoded)
+              setError("")
+              setResult(null)
+              stopCamera("idle")
+              setScannedFlash(true)
+              if (flashTimeoutRef.current !== null) {
+                window.clearTimeout(flashTimeoutRef.current)
+              }
+              flashTimeoutRef.current = window.setTimeout(() => {
+                if (mountedRef.current) {
+                  setScannedFlash(false)
+                }
+              }, 1600)
+
+              if (proximityRef.current && biometricRef.current) {
+                setScanNotice("QR scanned — submitting attendance…")
+                void submitToken(decoded)
+              } else if (!proximityRef.current) {
+                setScanNotice("QR scanned — confirm BLE proximity and biometrics, then tap Verify")
+              } else {
+                setScanNotice("QR scanned — confirm biometrics and tap Verify")
+              }
+              return
+            }
+          }
+        }
+
+        rafRef.current = window.requestAnimationFrame(scanFrame)
+      }
+
+      rafRef.current = window.requestAnimationFrame(scanFrame)
+    } catch (caught) {
+      if (!mountedRef.current || requestId !== requestIdRef.current) {
+        return
+      }
+      stopCamera("error")
+      const errName = caught instanceof DOMException || caught instanceof Error ? caught.name : ""
+      if (errName === "NotAllowedError" || errName === "PermissionDeniedError") {
+        setCameraError(
+          "Camera permission denied. Allow camera access in browser settings or paste the session token below."
+        )
+      } else if (errName === "NotFoundError" || errName === "DevicesNotFoundError") {
+        setCameraError("No camera found on this device. You can still paste the session token below.")
+      } else if (errName === "NotReadableError" || errName === "TrackStartError") {
+        setCameraError(
+          "Camera is in use by another app. Close it and tap Enable Camera, or paste the session token below."
+        )
+      } else if (errName === "OverconstrainedError") {
+        setCameraError("Rear camera unavailable. Tap Enable Camera to retry or paste the session token below.")
+      } else {
+        setCameraError(
+          caught instanceof Error && caught.message
+            ? `${caught.message}. You can still paste the session token below.`
+            : "Unable to access camera. You can still paste the session token below."
+        )
+      }
+    }
+  }, [stopCamera, submitToken])
+
+  useEffect(() => {
+    mountedRef.current = true
+    if (!demoMode) {
+      void startCamera()
+    }
+    return () => {
+      mountedRef.current = false
+      if (flashTimeoutRef.current !== null) {
+        window.clearTimeout(flashTimeoutRef.current)
+        flashTimeoutRef.current = null
+      }
+      stopCamera("idle")
+    }
+  }, [demoMode, startCamera, stopCamera])
 
   function toggleProximity() {
     setProximity((prev) => {
       const next = !prev
+      proximityRef.current = next
       if (next) setError("")
       return next
     })
@@ -649,47 +901,41 @@ function Scanner({
   function toggleBiometric() {
     setBiometric((prev) => {
       const next = !prev
+      biometricRef.current = next
       if (next) setError("")
       return next
     })
   }
 
   async function submit() {
-    const trimmed = token.trim()
-    if (!trimmed) return
-    if (!proximity) {
-      setError("BLE classroom proximity is required before submitting.")
-      return
-    }
-    if (!biometric) {
-      setError("Biometric confirmation is required before submitting.")
-      return
-    }
-    setLoading(true)
-    setResult(null)
-    setError("")
-    try {
-      const response = await markAttendance(trimmed, accessToken, demoMode)
-      setResult(response)
-      if (response.status === 200) {
-        await onAttendanceMarked()
-      }
-    } catch (caught) {
-      if (caught instanceof ApiError && caught.status === 401) {
-        onSessionExpired()
-        return
-      }
-      setError(caught instanceof Error ? caught.message : "Unable to mark attendance")
-    } finally {
-      setLoading(false)
-    }
+    await submitToken(token)
   }
+
+  const frameLabel = cameraActive
+    ? "LIVE CAMERA · SCANNING QR"
+    : cameraStatus === "starting"
+      ? "STARTING REAR CAMERA…"
+      : cameraStatus === "error"
+        ? "CAMERA UNAVAILABLE · USE TOKEN BELOW"
+        : demoMode
+          ? "CAMERA PREVIEW · SIMULATED"
+          : "ENTER SESSION TOKEN BELOW"
 
   return (
     <div className="page-view">
       <SectionHeading number="01" title="Classroom Check-In" />
       <p className="page-description">Scan the classroom QR or enter the session token from your instructor.</p>
-      <div className="scanner-frame">
+      <div
+        className={`scanner-frame${cameraActive ? " is-scanning" : ""}${scannedFlash ? " is-scanned" : ""}`}
+      >
+        <video
+          ref={videoRef}
+          className={`scanner-video${cameraActive ? " active" : ""}`}
+          playsInline
+          muted
+          autoPlay
+        />
+        <canvas ref={canvasRef} className="sr-only" aria-hidden="true" />
         <div className="scan-corners">
           <span />
           <span />
@@ -697,13 +943,70 @@ function Scanner({
           <span />
         </div>
         <ScanLine className="scan-beam" size={20} />
-        <div className="scanner-prompt">
-          <QrCode size={24} />
-          <strong>Camera ready</strong>
-          <span>Position QR inside the frame</span>
-        </div>
-        <span className="simulator-label">{demoMode ? "CAMERA PREVIEW · SIMULATED" : "ENTER SESSION TOKEN BELOW"}</span>
+        {!cameraActive && (
+          <div className="scanner-prompt">
+            <QrCode size={24} />
+            <strong>
+              {cameraStatus === "starting"
+                ? "Starting camera…"
+                : scannedFlash
+                  ? "QR code captured"
+                  : "Camera ready"}
+            </strong>
+            <span>
+              {cameraStatus === "starting"
+                ? "Allow camera access when prompted"
+                : "Position QR inside the frame"}
+            </span>
+          </div>
+        )}
+        <span className="simulator-label">{frameLabel}</span>
       </div>
+
+      <div className="scanner-actions">
+        {cameraActive || cameraStatus === "starting" ? (
+          <button type="button" className="camera-toggle-btn active" onClick={() => stopCamera("idle")}>
+            <CameraOff size={14} />
+            Stop Camera
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="camera-toggle-btn"
+            onClick={() => {
+              void startCamera()
+            }}
+          >
+            <Camera size={14} />
+            Enable Camera
+          </button>
+        )}
+        <span className={`camera-status-pill ${cameraStatus}`}>
+          {cameraStatus === "scanning"
+            ? "Rear camera active"
+            : cameraStatus === "starting"
+              ? "Requesting access"
+              : cameraStatus === "error"
+                ? "Fallback mode"
+                : demoMode
+                  ? "Demo preview"
+                  : "Camera paused"}
+        </span>
+      </div>
+
+      {scanNotice && (
+        <div className="scan-notice" role="status">
+          <Check size={15} />
+          <span>{scanNotice}</span>
+        </div>
+      )}
+
+      {cameraError && (
+        <div className="camera-error" role="status">
+          <CircleHelp size={15} />
+          <span>{cameraError}</span>
+        </div>
+      )}
 
       <label className="field-label session-label" htmlFor="session-token">
         SESSION TOKEN <span>REQUIRED</span>
