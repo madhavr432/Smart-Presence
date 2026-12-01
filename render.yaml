@@ -1,0 +1,30 @@
+databases:
+  - name: smart-presence-db
+    databaseName: smart_presence
+    plan: free
+
+services:
+  - type: web
+    name: smart-presence-api
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn backend.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: ALGORITHM
+        value: HS256
+      - key: SECRET_KEY
+        generateValue: true
+      - key: DATABASE_URL
+        fromDatabase:
+          name: smart-presence-db
+          property: connectionString
+      - key: PGSSLMODE
+        value: prefer
+      - key: CORS_ORIGINS
+        sync: false
+      - key: CORS_ORIGIN_REGEX
+        sync: false

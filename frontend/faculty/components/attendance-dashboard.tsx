@@ -1,0 +1,1987 @@
+"use client"
+
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { QRCodeSVG } from "qrcode.react"
+import {
+  ArrowDownToLine,
+  ArrowLeft,
+  ArrowRight,
+  BarChart3,
+  Bell,
+  BookOpen,
+  CalendarDays,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  CircleHelp,
+  Clock3,
+  Copy,
+  Download,
+  FileClock,
+  Filter,
+  LayoutDashboard,
+  LifeBuoy,
+  Lock,
+  LogOut,
+  Mail,
+  Menu,
+  MoreHorizontal,
+  Plus,
+  QrCode,
+  Radio,
+  Search,
+  Settings2,
+  ShieldCheck,
+  Sparkles,
+  Users,
+  Wifi,
+  X,
+} from "lucide-react"
+import type {
+  Assignment,
+  AttendanceSession,
+  AttendanceStatus,
+  FacultyProfile,
+  SessionRecord,
+  SessionStatus,
+  Student,
+} from "@/lib/api"
+import {
+  ApiError,
+  assignments as fallbackAssignments,
+  closeSession,
+  fetchAssignments,
+  fetchFacultyProfile,
+  fetchSessionQr,
+  fetchSessionRoster,
+  fetchSessions,
+  getStudentCount,
+  isDemoMode as defaultDemoMode,
+  loginFaculty,
+  mockFacultyProfile,
+  mockHistory,
+  mockStudents,
+  setAccessToken,
+  startSession,
+} from "@/lib/api"
+
+type View = "Overview" | "My Classes & Schedule" | "Live Session" | "Attendance History & Reports"
+type RosterFilter = "All" | AttendanceStatus
+
+type StoredAuth = {
+  accessToken: string
+  demoMode: boolean
+  faculty: FacultyProfile
+}
+
+const AUTH_STORAGE_KEY = "smart_presence_faculty_auth"
+
+const navItems: { label: View; icon: typeof LayoutDashboard }[] = [
+  { label: "Overview", icon: LayoutDashboard },
+  { label: "My Classes & Schedule", icon: BookOpen },
+  { label: "Live Session", icon: Radio },
+  { label: "Attendance History & Reports", icon: FileClock },
+]
+
+function initials(name: string) {
+  const parts = name.trim().split(/\s+/).filter(Boolean)
+  if (parts.length === 0) return "FP"
+  return parts.map((part) => part[0]).slice(0, 2).join("").toUpperCase()
+}
+
+function classLabel(item: Assignment) {
+  return `${item.branch} - ${item.section}`
+}
+
+function formatDate(date: string) {
+  const parsed = new Date(date.includes("T") ? date : `${date}T12:00:00`)
+  if (Number.isNaN(parsed.getTime())) return date
+  return parsed.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })
+}
+
+function formatShortTime(value: string | null) {
+  if (!value) return "—"
+  if (/^\d{2}:\d{2}/.test(value)) return value.slice(0, 5)
+  const parsed = new Date(value)
+  if (Number.isNaN(parsed.getTime())) return value
+  return parsed.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" })
+}
+
+function parseSessionTimestamp(startedAt: string, sessionDate?: string): number | null {
+  const trimmed = startedAt.trim()
+  const timeMatch = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(trimmed)
+  if (timeMatch) {
+    const hours = Number(timeMatch[1])
+    const minutes = Number(timeMatch[2])
+    const seconds = Number(timeMatch[3] ?? 0)
+    if (hours >= 0 && hours <= 23 && minutes >= 0 && minutes <= 59 && seconds >= 0 && seconds <= 59) {
+      const now = new Date()
+      let year = now.getFullYear()
+      let month = now.getMonth()
+      let day = now.getDate()
+      if (sessionDate && /^\d{4}-\d{2}-\d{2}$/.test(sessionDate)) {
+        const [y, m, d] = sessionDate.split("-").map(Number)
+        year = y
+        month = m - 1
+        day = d
+      }
+      return new Date(year, month, day, hours, minutes, seconds).getTime()
+    }
+  }
+  const parsed = new Date(trimmed)
+  const ms = parsed.getTime()
+  return Number.isNaN(ms) ? null : ms
+}
+
+function StatusPill({ status }: { status: AttendanceStatus | SessionStatus }) {
+  const variant =
+    status === "PRESENT" || status === "OPEN"
+      ? "status-present"
+      : status === "PENDING"
+        ? "status-pending"
+        : "status-absent"
+
+  return (
+    <span className={`status-pill ${variant}`}>
+      <span className="status-dot" />
+      {status}
+    </span>
+  )
+}
+
+function AssignmentCard({ item, onStart }: { item: Assignment; onStart: (item: Assignment) => void }) {
+  return (
+    <article className="assignment-card">
+      <div className="assignment-card-top">
+        <span className="subject-code">{item.subject_id}</span>
+        <button className="icon-button subtle" aria-label={`More options for ${item.subject_name}`}>
+          <MoreHorizontal size={18} />
+        </button>
+      </div>
+      <h3>{item.subject_name}</h3>
+      <div className="assignment-meta">
+        <span className="meta-chip">
+          <Users size={14} />
+          {classLabel(item)}
+        </span>
+        <span className="meta-chip">
+          <BookOpen size={14} />
+          {item.lab_batch ? `Lab Batch ${item.lab_batch}` : "Full Class Lecture"}
+        </span>
+      </div>
+      <div className="assignment-line">
+        <span>
+          <Clock3 size={15} />
+          {item.start_time} – {item.end_time}
+        </span>
+        <span>
+          <CalendarDays size={15} />
+          {item.class_day}
+        </span>
+      </div>
+      <div className="assignment-line">
+        <span>
+          <span className="room-icon">⌂</span>
+          {item.room_no}
+        </span>
+        <span>
+          <Users size={15} />
+          {item.enrolled} students
+        </span>
+      </div>
+      <button className="button-primary card-action" onClick={() => onStart(item)}>
+        <Radio size={16} />
+        Start Attendance Session
+        <ArrowRight size={15} />
+      </button>
+    </article>
+  )
+}
+
+function AttendanceTable({ students, filter, query }: { students: Student[]; filter: RosterFilter; query: string }) {
+  const normalizedQuery = query.trim().toLowerCase()
+  const visible = students.filter(
+    (student) =>
+      (filter === "All" || student.status === filter) &&
+      `${student.student_name} ${student.enrollment_no} ${student.roll_no}`.toLowerCase().includes(normalizedQuery),
+  )
+
+  return (
+    <div className="table-wrap">
+      <table className="roster-table">
+        <thead>
+          <tr>
+            <th>ROLL NO.</th>
+            <th>STUDENT</th>
+            <th>ENROLLMENT NO.</th>
+            <th>LAB BATCH</th>
+            <th>MARKED AT</th>
+            <th>STATUS</th>
+          </tr>
+        </thead>
+        <tbody>
+          {visible.map((student) => (
+            <tr key={student.enrollment_no}>
+              <td className="roll-number">{student.roll_no}</td>
+              <td>
+                <div className="student-cell">
+                  <span className="student-avatar">{initials(student.student_name)}</span>
+                  <span className="student-name">{student.student_name}</span>
+                </div>
+              </td>
+              <td className="mono-text">{student.enrollment_no}</td>
+              <td>
+                <span className="batch-label">{student.lab_batch ?? "Full Class"}</span>
+              </td>
+              <td className="muted-cell">{formatShortTime(student.marked_at)}</td>
+              <td>
+                <StatusPill status={student.status} />
+              </td>
+            </tr>
+          ))}
+          {visible.length === 0 && (
+            <tr>
+              <td colSpan={6} className="empty-row">
+                No students match this filter.
+              </td>
+            </tr>
+          )}
+        </tbody>
+      </table>
+    </div>
+  )
+}
+
+export function AttendanceDashboard() {
+  const [hydrated, setHydrated] = useState(false)
+  const [isAuthenticated, setIsAuthenticated] = useState(false)
+  const [demoMode, setDemoMode] = useState(defaultDemoMode)
+  const [faculty, setFaculty] = useState<FacultyProfile>(mockFacultyProfile)
+
+  const [loginEmail, setLoginEmail] = useState("")
+  const [loginPassword, setLoginPassword] = useState("")
+  const [loginError, setLoginError] = useState("")
+  const [loginPending, setLoginPending] = useState(false)
+
+  const [view, setView] = useState<View>("Overview")
+  const [mobileNav, setMobileNav] = useState(false)
+  const [workspaceLoading, setWorkspaceLoading] = useState(false)
+  const [assignmentsList, setAssignmentsList] = useState<Assignment[]>([])
+  const [historyList, setHistoryList] = useState<SessionRecord[]>([])
+  const [studentCount, setStudentCount] = useState<number>(0)
+
+  const [session, setSession] = useState<AttendanceSession | null>(null)
+  const [selectedAssignment, setSelectedAssignment] = useState<Assignment | null>(null)
+  const [qrImageUrl, setQrImageUrl] = useState<string | null>(null)
+  const [students, setStudents] = useState<Student[]>([])
+  const [filter, setFilter] = useState<RosterFilter>("All")
+  const [query, setQuery] = useState("")
+  const [search, setSearch] = useState("")
+  const [projector, setProjector] = useState(false)
+  const [confirmClose, setConfirmClose] = useState(false)
+  const [drawer, setDrawer] = useState<SessionRecord | null>(null)
+  const [copied, setCopied] = useState(false)
+  const [elapsed, setElapsed] = useState(0)
+  const [toast, setToast] = useState("")
+  const [historyFilter, setHistoryFilter] = useState("All sessions")
+  const [startingId, setStartingId] = useState<number | null>(null)
+  const qrContainerRef = useRef<HTMLDivElement | null>(null)
+
+  const today = new Intl.DateTimeFormat("en-US", {
+    weekday: "long",
+    month: "long",
+    day: "numeric",
+    year: "numeric",
+  }).format(new Date())
+
+  const persistAuth = useCallback((auth: StoredAuth | null) => {
+    try {
+      if (!auth) {
+        window.sessionStorage.removeItem(AUTH_STORAGE_KEY)
+      } else {
+        window.sessionStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(auth))
+      }
+    } catch {
+      // Ignore storage errors in restricted environments
+    }
+  }, [])
+
+  const signOut = useCallback(
+    (message?: string) => {
+      setAccessToken(null)
+      persistAuth(null)
+      setIsAuthenticated(false)
+      setWorkspaceLoading(false)
+      setSession(null)
+      setSelectedAssignment(null)
+      setAssignmentsList([])
+      setHistoryList([])
+      setStudentCount(0)
+      setStudents([])
+      setQrImageUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev)
+        return null
+      })
+      setMobileNav(false)
+      setConfirmClose(false)
+      setDrawer(null)
+      setView("Overview")
+      if (message) setToast(message)
+    },
+    [persistAuth],
+  )
+
+  const loadWorkspace = useCallback(
+    async (mode: boolean, fallbackProfile?: FacultyProfile) => {
+      if (mode) {
+        setFaculty(mockFacultyProfile)
+        setAssignmentsList(fallbackAssignments)
+        setHistoryList(mockHistory)
+        setStudentCount(136)
+        setStudents((prev) => (prev.length > 0 ? prev : []))
+        return
+      }
+
+      const [profileRes, assignmentsRes, sessionsRes, countRes] = await Promise.allSettled([
+        fetchFacultyProfile(false),
+        fetchAssignments(false),
+        fetchSessions(false),
+        getStudentCount(false),
+      ])
+
+      const unauthorized = [profileRes, assignmentsRes, sessionsRes, countRes].some(
+        (res) => res.status === "rejected" && res.reason instanceof ApiError && res.reason.status === 401,
+      )
+      if (unauthorized) {
+        signOut("Session expired. Please sign in again.")
+        return
+      }
+
+      const resolvedFaculty = profileRes.status === "fulfilled" ? profileRes.value : fallbackProfile
+      if (profileRes.status === "fulfilled") {
+        setFaculty(profileRes.value)
+        if (fallbackProfile) {
+          const token = window.sessionStorage.getItem(AUTH_STORAGE_KEY)
+          if (token) {
+            try {
+              const parsed = JSON.parse(token) as StoredAuth
+              persistAuth({ ...parsed, faculty: profileRes.value })
+            } catch {
+              // ignore
+            }
+          }
+        }
+      } else if (fallbackProfile) {
+        setFaculty(fallbackProfile)
+      }
+
+      const nextAssignments = assignmentsRes.status === "fulfilled" ? assignmentsRes.value : []
+      setAssignmentsList(nextAssignments)
+
+      const nextSessions = sessionsRes.status === "fulfilled" ? sessionsRes.value : []
+      setHistoryList(nextSessions)
+
+      if (countRes.status === "fulfilled") {
+        setStudentCount(countRes.value.count)
+      } else {
+        setStudentCount(0)
+      }
+
+      if (sessionsRes.status === "fulfilled") {
+        const openSession = nextSessions.find((row) => row.status === "OPEN")
+        if (openSession) {
+          const restoredSession: AttendanceSession = {
+            session_id: openSession.session_id,
+            assignment_id: openSession.assignment_id,
+            session_token: openSession.session_token,
+            session_date: openSession.session_date,
+            started_at: openSession.started_at,
+            closed_at: openSession.closed_at,
+            status: openSession.status,
+          }
+          const matchedAssignment = nextAssignments.find((item) => item.assignment_id === openSession.assignment_id) ?? null
+          const [branch = "", section = ""] = (openSession.branch_section ?? "").split(" - ")
+          const fallbackAssignment: Assignment = {
+            assignment_id: openSession.assignment_id,
+            faculty_id: resolvedFaculty?.faculty_id ?? 0,
+            subject_id: openSession.subject_id ?? "",
+            subject_name: openSession.subject_name,
+            class_id: 0,
+            branch: branch || "Class",
+            section: section || "",
+            lab_batch: openSession.lab_batch,
+            class_day: "",
+            start_time: openSession.started_at,
+            end_time: "",
+            room_no: "",
+            enrolled: openSession.total_eligible ?? openSession.present + openSession.absent,
+          }
+          setSelectedAssignment(matchedAssignment ?? fallbackAssignment)
+          setSession(restoredSession)
+
+          try {
+            const roster = await fetchSessionRoster(openSession.session_token, false)
+            setStudents(roster)
+          } catch (err) {
+            if (err instanceof ApiError && err.status === 401) {
+              signOut("Session expired. Please sign in again.")
+              return
+            }
+            setStudents([])
+          }
+        } else {
+          setSession((prev) => (prev?.status === "OPEN" ? null : prev))
+          setSelectedAssignment((prev) => (prev ? null : prev))
+          setStudents((prev) => (prev.length > 0 ? [] : prev))
+        }
+      }
+    },
+    [persistAuth, signOut],
+  )
+
+  useEffect(() => {
+    let cancelled = false
+    let hasStoredAuth = false
+    try {
+      const raw = window.sessionStorage.getItem(AUTH_STORAGE_KEY)
+      if (raw) {
+        const parsed = JSON.parse(raw) as StoredAuth
+        if (parsed && parsed.accessToken) {
+          hasStoredAuth = true
+          setAccessToken(parsed.accessToken)
+          setDemoMode(Boolean(parsed.demoMode))
+          setFaculty(parsed.faculty ?? mockFacultyProfile)
+          setIsAuthenticated(true)
+          setWorkspaceLoading(true)
+          void loadWorkspace(Boolean(parsed.demoMode), parsed.faculty)
+            .catch(() => {
+              if (!cancelled) setToast("Loaded partial workspace data")
+            })
+            .finally(() => {
+              if (!cancelled) setWorkspaceLoading(false)
+            })
+        }
+      }
+    } catch {
+      // Ignore corrupt sessionStorage
+    } finally {
+      if (!cancelled) {
+        setHydrated(true)
+        if (!hasStoredAuth) setWorkspaceLoading(false)
+      }
+    }
+
+    return () => {
+      cancelled = true
+    }
+  }, [loadWorkspace])
+
+  useEffect(() => {
+    if (!session || session.status !== "OPEN") {
+      setElapsed(0)
+      return
+    }
+    const startMs = parseSessionTimestamp(session.started_at, session.session_date)
+    if (startMs === null) {
+      setElapsed(0)
+      return
+    }
+    const tick = () => setElapsed(Math.max(0, Math.floor((Date.now() - startMs) / 1000)))
+    tick()
+    const timer = window.setInterval(tick, 1000)
+    return () => window.clearInterval(timer)
+  }, [session])
+
+  useEffect(() => {
+    if (!toast) return
+    const timeout = window.setTimeout(() => setToast(""), 3200)
+    return () => window.clearTimeout(timeout)
+  }, [toast])
+
+  // Fetch backend QR image when in live mode with an active session
+  useEffect(() => {
+    if (!isAuthenticated || demoMode || !session || session.status !== "OPEN") {
+      setQrImageUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev)
+        return null
+      })
+      return
+    }
+
+    let cancelled = false
+    let objectUrl: string | null = null
+
+    fetchSessionQr(session.session_token, false)
+      .then((url) => {
+        if (cancelled) {
+          if (url) URL.revokeObjectURL(url)
+          return
+        }
+        objectUrl = url
+        setQrImageUrl((prev) => {
+          if (prev) URL.revokeObjectURL(prev)
+          return url
+        })
+      })
+      .catch((err) => {
+        if (cancelled) return
+        setQrImageUrl((prev) => {
+          if (prev) URL.revokeObjectURL(prev)
+          return null
+        })
+        if (err instanceof ApiError && err.status === 401) {
+          signOut("Session expired. Please sign in again.")
+        }
+      })
+
+    return () => {
+      cancelled = true
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
+    }
+  }, [demoMode, isAuthenticated, session?.session_token, session?.status, signOut])
+
+  // Poll live attendance roster every 4 seconds while session is OPEN in live mode
+  useEffect(() => {
+    if (!isAuthenticated || demoMode || !session || session.status !== "OPEN") return
+
+    let cancelled = false
+    const pollRoster = async () => {
+      try {
+        const latest = await fetchSessionRoster(session.session_token, false)
+        if (!cancelled) setStudents(latest)
+      } catch (err) {
+        if (!cancelled && err instanceof ApiError && err.status === 401) {
+          signOut("Session expired. Please sign in again.")
+        }
+      }
+    }
+
+    void pollRoster()
+    const interval = window.setInterval(() => {
+      void pollRoster()
+    }, 4000)
+
+    return () => {
+      cancelled = true
+      window.clearInterval(interval)
+    }
+  }, [demoMode, isAuthenticated, session?.session_token, session?.status, signOut])
+
+  const presentCount = students.filter((student) => student.status === "PRESENT").length
+  const pendingCount = students.filter((student) => student.status === "PENDING").length
+  const absentCount = students.filter((student) => student.status === "ABSENT").length
+  const totalStudents = students.length
+  const presentPercent = totalStudents > 0 ? Math.round((presentCount / totalStudents) * 100) : 0
+  const elapsedLabel = `${String(Math.floor(elapsed / 3600)).padStart(2, "0")}:${String(Math.floor((elapsed % 3600) / 60)).padStart(2, "0")}:${String(elapsed % 60).padStart(2, "0")}`
+
+  const filteredAssignments = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    if (!q) return assignmentsList
+    return assignmentsList.filter((item) =>
+      `${item.subject_id} ${item.subject_name} ${item.branch} ${item.section} ${item.room_no}`.toLowerCase().includes(q),
+    )
+  }, [assignmentsList, search])
+
+  const visibleHistory = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    return historyList.filter((row) => {
+      const matchesTime =
+        historyFilter === "All sessions" ||
+        (historyFilter === "This week" && new Date(`${row.session_date}T12:00:00`) >= new Date(Date.now() - 7 * 86400000))
+      const matchesSearch =
+        !q || `${row.subject_name} ${row.branch_section} ${row.session_id} ${row.session_token}`.toLowerCase().includes(q)
+      return matchesTime && matchesSearch
+    })
+  }, [historyFilter, historyList, search])
+
+  const averageAttendance = useMemo(() => {
+    if (historyList.length === 0) return demoMode ? 87 : 0
+    const totals = historyList.reduce(
+      (acc, row) => {
+        acc.present += row.present
+        acc.total += row.total_eligible ?? row.present + row.absent
+        return acc
+      },
+      { present: 0, total: 0 },
+    )
+    return totals.total > 0 ? Math.round((totals.present / totals.total) * 100) : 0
+  }, [demoMode, historyList])
+
+  const primaryAssignment = selectedAssignment ?? assignmentsList[0] ?? null
+
+  async function handleLoginSubmit(event: FormEvent) {
+    event.preventDefault()
+    setLoginError("")
+    if (!loginEmail.trim() || !loginPassword) {
+      setLoginError("Please enter your faculty email and password.")
+      return
+    }
+
+    setLoginPending(true)
+    try {
+      const result = await loginFaculty(loginEmail, loginPassword, false)
+      const fallbackProfile: FacultyProfile = {
+        faculty_id: result.faculty_id || 1,
+        faculty_name: loginEmail.split("@")[0] || "Faculty Member",
+        email: loginEmail.trim(),
+      }
+      setDemoMode(false)
+      setFaculty(fallbackProfile)
+      persistAuth({ accessToken: result.access_token, demoMode: false, faculty: fallbackProfile })
+      setWorkspaceLoading(true)
+      setIsAuthenticated(true)
+      try {
+        await loadWorkspace(false, fallbackProfile)
+      } finally {
+        setWorkspaceLoading(false)
+      }
+      setToast("Signed in to live faculty portal")
+    } catch (err) {
+      setLoginError(err instanceof Error ? err.message : "Could not sign in. Check your credentials.")
+    } finally {
+      setLoginPending(false)
+    }
+  }
+
+  async function handleEnterDemoMode() {
+    setLoginError("")
+    setLoginPending(true)
+    try {
+      const result = await loginFaculty(mockFacultyProfile.email, "", true)
+      setDemoMode(true)
+      setFaculty(mockFacultyProfile)
+      persistAuth({ accessToken: result.access_token, demoMode: true, faculty: mockFacultyProfile })
+      setWorkspaceLoading(true)
+      setIsAuthenticated(true)
+      try {
+        await loadWorkspace(true, mockFacultyProfile)
+      } finally {
+        setWorkspaceLoading(false)
+      }
+      setToast("Entered Demo Mode")
+    } finally {
+      setLoginPending(false)
+    }
+  }
+
+  function toggleModeFromTopbar() {
+    if (demoMode) {
+      signOut("Switched to Live API mode. Please sign in with your faculty credentials.")
+      setDemoMode(false)
+    } else {
+      void handleEnterDemoMode()
+    }
+  }
+
+  async function beginSession(item: Assignment) {
+    if (startingId !== null) return
+    if (session?.status === "OPEN") {
+      setToast("An attendance session is already open. Close it before starting a new one.")
+      setView("Live Session")
+      setMobileNav(false)
+      return
+    }
+
+    setStartingId(item.assignment_id)
+    try {
+      const result = await startSession(item.assignment_id, demoMode)
+      const started = new Date()
+      const localDate = `${started.getFullYear()}-${String(started.getMonth() + 1).padStart(2, "0")}-${String(started.getDate()).padStart(2, "0")}`
+      const token = result.session_key
+      const nextSession: AttendanceSession = {
+        session_id: result.session_id ?? Math.floor(Date.now() / 1000),
+        assignment_id: result.assignment_id ?? item.assignment_id,
+        session_token: token,
+        session_date: result.session_date ?? localDate,
+        started_at: result.started_at ?? started.toISOString(),
+        closed_at: null,
+        status: result.status ?? "OPEN",
+      }
+      setSelectedAssignment(item)
+      setSession(nextSession)
+      setFilter("All")
+
+      if (demoMode) {
+        setStudents(
+          mockStudents.map((student, index) => ({
+            ...student,
+            status: index < 21 ? "PRESENT" : "PENDING",
+            marked_at: index < 21 ? `09:${String(12 + (index % 42)).padStart(2, "0")}` : null,
+          })),
+        )
+      } else {
+        setStudents([])
+        void fetchSessions(false)
+          .then((updated) => setHistoryList(updated))
+          .catch(() => {
+            // Ignore transient history refresh failure
+          })
+      }
+
+      setElapsed(0)
+      setView("Live Session")
+      setMobileNav(false)
+      setToast("Attendance session started")
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        signOut("Session expired. Please sign in again.")
+      } else if (err instanceof ApiError && err.status === 409) {
+        setToast(err.detail || "An attendance session is already open. Close it before starting a new one.")
+        if (!demoMode) {
+          void loadWorkspace(false, faculty).then(() => {
+            setView("Live Session")
+            setMobileNav(false)
+          })
+        } else {
+          setView("Live Session")
+          setMobileNav(false)
+        }
+      } else {
+        setToast(err instanceof Error ? err.message : "Could not start session. Check API configuration.")
+      }
+    } finally {
+      setStartingId(null)
+    }
+  }
+
+  async function endSession() {
+    if (!session) return
+    try {
+      await closeSession(session.session_token, demoMode)
+      const closedTime = new Date().toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" })
+
+      if (demoMode) {
+        setStudents((current) =>
+          current.map((student) =>
+            student.status === "PENDING" ? { ...student, status: "ABSENT", marked_at: closedTime } : student,
+          ),
+        )
+      } else {
+        try {
+          const latestRoster = await fetchSessionRoster(session.session_token, false)
+          setStudents(latestRoster)
+        } catch (rosterErr) {
+          if (rosterErr instanceof ApiError && rosterErr.status === 401) {
+            signOut("Session expired. Please sign in again.")
+            return
+          }
+          setStudents((current) =>
+            current.map((student) =>
+              student.status === "PENDING" ? { ...student, status: "ABSENT", marked_at: closedTime } : student,
+            ),
+          )
+        }
+        try {
+          const updatedSessions = await fetchSessions(false)
+          setHistoryList(updatedSessions)
+        } catch (historyErr) {
+          if (historyErr instanceof ApiError && historyErr.status === 401) {
+            signOut("Session expired. Please sign in again.")
+            return
+          }
+        }
+      }
+
+      const closedSession: AttendanceSession = { ...session, status: "CLOSED", closed_at: closedTime }
+      setSession(closedSession)
+      if (demoMode && selectedAssignment) {
+        const finalPresent = students.filter((s) => s.status === "PRESENT").length
+        const finalAbsent = students.length - finalPresent
+        setHistoryList((prev) => [
+          {
+            ...closedSession,
+            subject_id: selectedAssignment.subject_id,
+            subject_name: selectedAssignment.subject_name,
+            branch_section: classLabel(selectedAssignment),
+            lab_batch: selectedAssignment.lab_batch,
+            started_at: formatShortTime(closedSession.started_at),
+            present: finalPresent,
+            absent: finalAbsent,
+            total_eligible: students.length,
+          },
+          ...prev,
+        ])
+      }
+      setConfirmClose(false)
+      setToast("Session closed. Remaining students marked absent.")
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        signOut("Session expired. Please sign in again.")
+      } else {
+        setToast(err instanceof Error ? err.message : "Could not close session. Try again.")
+      }
+    }
+  }
+
+  function downloadQrPng() {
+    if (!session || session.status !== "OPEN") {
+      setToast("Start an attendance session to download its QR code.")
+      return
+    }
+
+    const filename = `smart-presence-qr-${session.session_token}.png`
+
+    if (qrImageUrl) {
+      const link = document.createElement("a")
+      link.href = qrImageUrl
+      link.download = filename
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      setToast("QR code PNG downloaded")
+      return
+    }
+
+    const svg = qrContainerRef.current?.querySelector("svg")
+    if (!svg) {
+      setToast("QR code is not ready yet")
+      return
+    }
+
+    const serializer = new XMLSerializer()
+    const svgString = serializer.serializeToString(svg)
+    const svgBlob = new Blob([svgString], { type: "image/svg+xml;charset=utf-8" })
+    const svgUrl = URL.createObjectURL(svgBlob)
+    const img = new Image()
+
+    img.onload = () => {
+      const baseWidth = svg.viewBox?.baseVal?.width || svg.clientWidth || 210
+      const baseHeight = svg.viewBox?.baseVal?.height || svg.clientHeight || 210
+      const scale = 4
+      const canvas = document.createElement("canvas")
+      canvas.width = baseWidth * scale
+      canvas.height = baseHeight * scale
+      const ctx = canvas.getContext("2d")
+      if (!ctx) {
+        URL.revokeObjectURL(svgUrl)
+        setToast("Could not export QR PNG")
+        return
+      }
+      ctx.fillStyle = "#ffffff"
+      ctx.fillRect(0, 0, canvas.width, canvas.height)
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+      canvas.toBlob((pngBlob) => {
+        URL.revokeObjectURL(svgUrl)
+        if (!pngBlob) {
+          setToast("Could not export QR PNG")
+          return
+        }
+        const pngUrl = URL.createObjectURL(pngBlob)
+        const link = document.createElement("a")
+        link.href = pngUrl
+        link.download = filename
+        document.body.appendChild(link)
+        link.click()
+        link.remove()
+        window.setTimeout(() => URL.revokeObjectURL(pngUrl), 1000)
+        setToast("QR code PNG downloaded")
+      }, "image/png")
+    }
+
+    img.onerror = () => {
+      URL.revokeObjectURL(svgUrl)
+      setToast("Could not render QR PNG")
+    }
+
+    img.src = svgUrl
+  }
+
+  async function copyToken() {
+    if (!session) return
+    try {
+      await navigator.clipboard.writeText(session.session_token)
+      setCopied(true)
+      setToast("Session token copied")
+    } catch {
+      setToast(`Session token: ${session.session_token}`)
+    }
+    window.setTimeout(() => setCopied(false), 1800)
+  }
+
+  function exportCsv() {
+    const rows = [
+      ["session_date", "subject_name", "branch_section", "lab_batch", "started_at", "closed_at", "present", "absent", "status"],
+      ...visibleHistory.map((row) => [
+        row.session_date,
+        row.subject_name,
+        row.branch_section,
+        row.lab_batch ?? "Full class",
+        row.started_at,
+        row.closed_at ?? "",
+        String(row.present),
+        String(row.absent),
+        row.status,
+      ]),
+    ]
+    const blob = new Blob(
+      [rows.map((row) => row.map((cell) => `"${cell.replaceAll('"', '""')}"`).join(",")).join("\n")],
+      { type: "text/csv;charset=utf-8" },
+    )
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement("a")
+    link.href = url
+    link.download = "smart-presence-attendance-history.csv"
+    link.click()
+    URL.revokeObjectURL(url)
+    setToast("Attendance history exported")
+  }
+
+  function navigate(next: View) {
+    setView(next)
+    setMobileNav(false)
+  }
+
+  if (!hydrated || workspaceLoading) {
+    return (
+      <div className="auth-gate">
+        <div className="auth-card auth-loading">
+          <div className="auth-brand">
+            <span className="brand-mark">
+              <Radio size={19} strokeWidth={2.4} />
+            </span>
+            <div>
+              <strong>Smart Presence</strong>
+              <small>FACULTY PORTAL</small>
+            </div>
+          </div>
+          <p className="auth-subtitle">
+            {workspaceLoading ? "Restoring faculty workspace and active sessions…" : "Loading faculty workspace…"}
+          </p>
+        </div>
+      </div>
+    )
+  }
+
+  if (!isAuthenticated) {
+    return (
+      <div className="auth-gate">
+        <section className="auth-card" aria-label="Faculty Sign In">
+          <div className="auth-header">
+            <div className="auth-brand">
+              <span className="brand-mark">
+                <Radio size={19} strokeWidth={2.4} />
+              </span>
+              <div>
+                <strong>Smart Presence</strong>
+                <small>FACULTY PORTAL</small>
+              </div>
+            </div>
+            <span className="auth-badge">{demoMode ? "DEMO READY" : "LIVE API"}</span>
+          </div>
+
+          <h1>Faculty sign in</h1>
+          <p className="auth-subtitle">
+            Authenticate with your institutional faculty email to manage live QR sessions and attendance rosters.
+          </p>
+
+          {loginError && (
+            <div className="auth-error" role="alert">
+              {loginError}
+            </div>
+          )}
+
+          <form className="auth-form" onSubmit={handleLoginSubmit}>
+            <label className="auth-field">
+              <span>Faculty email</span>
+              <div className="auth-input-wrap">
+                <Mail size={16} />
+                <input
+                  type="email"
+                  autoComplete="email"
+                  placeholder="faculty1@example.com"
+                  value={loginEmail}
+                  onChange={(event) => setLoginEmail(event.target.value)}
+                  disabled={loginPending}
+                />
+              </div>
+            </label>
+
+            <label className="auth-field">
+              <span>Password</span>
+              <div className="auth-input-wrap">
+                <Lock size={16} />
+                <input
+                  type="password"
+                  autoComplete="current-password"
+                  placeholder="Enter your password"
+                  value={loginPassword}
+                  onChange={(event) => setLoginPassword(event.target.value)}
+                  disabled={loginPending}
+                />
+              </div>
+            </label>
+
+            <button type="submit" className="button-primary auth-submit" disabled={loginPending}>
+              {loginPending ? "Signing in…" : "Sign in to Faculty Portal"}
+              <ArrowRight size={15} />
+            </button>
+          </form>
+
+          <div className="auth-divider">
+            <span>or explore without backend</span>
+          </div>
+
+          <button type="button" className="button-secondary auth-demo-btn" onClick={handleEnterDemoMode} disabled={loginPending}>
+            <Sparkles size={15} />
+            Enter Demo Mode
+          </button>
+        </section>
+      </div>
+    )
+  }
+
+  const facultyCode = `FAC-${String(faculty.faculty_id || 1).padStart(3, "0")}`
+  const facultyInitials = initials(faculty.faculty_name)
+
+  return (
+    <div className="dashboard-shell">
+      <aside className={`sidebar ${mobileNav ? "mobile-open" : ""}`} aria-label="Primary sidebar">
+        <div className="brand-row">
+          <div className="brand-mark">
+            <Radio size={19} strokeWidth={2.4} />
+          </div>
+          <div className="brand-copy">
+            <span>
+              smart<span className="brand-presence">presence</span>
+            </span>
+            <small>FACULTY PORTAL</small>
+          </div>
+          <button className="icon-button mobile-drawer-close" onClick={() => setMobileNav(false)} aria-label="Close navigation">
+            <X size={18} />
+          </button>
+        </div>
+
+        <div className="workspace-label">WORKSPACE</div>
+        <nav className="sidebar-nav" aria-label="Main navigation">
+          {navItems.map(({ label, icon: Icon }) => (
+            <button
+              key={label}
+              title={label}
+              onClick={() => navigate(label)}
+              className={`nav-item ${view === label ? "nav-active" : ""}`}
+            >
+              <Icon size={18} />
+              <span>{label}</span>
+              {label === "Live Session" && session?.status === "OPEN" && <i className="nav-live-dot" />}
+            </button>
+          ))}
+        </nav>
+
+        <div className="sidebar-bottom">
+          <div className="help-card">
+            <div className="help-icon">
+              <LifeBuoy size={17} />
+            </div>
+            <strong>Need a hand?</strong>
+            <span>Visit our faculty help center for guides and support.</span>
+            <button onClick={() => setToast("Help center is coming soon")}>
+              Visit help center <ArrowRight size={13} />
+            </button>
+          </div>
+          <button className="sidebar-footer" onClick={toggleModeFromTopbar}>
+            <Settings2 size={17} />
+            {demoMode ? "Switch to Live API" : "Switch to Demo Mode"}
+          </button>
+          <button className="sidebar-footer signout-btn" onClick={() => signOut("Signed out")}>
+            <LogOut size={17} />
+            Sign out
+          </button>
+        </div>
+
+        <div className="sidebar-profile">
+          <div className="profile-avatar">{facultyInitials}</div>
+          <div className="profile-text">
+            <strong>{faculty.faculty_name}</strong>
+            <span>Faculty · {facultyCode}</span>
+          </div>
+          <button className="icon-button profile-menu" onClick={() => signOut("Signed out")} aria-label="Sign out" title="Sign out">
+            <LogOut size={15} />
+          </button>
+        </div>
+      </aside>
+
+      <div className="main-column">
+        <header className="topbar">
+          <div className="topbar-left">
+            <button className="icon-button mobile-menu" onClick={() => setMobileNav(!mobileNav)} aria-label="Open navigation">
+              <Menu size={19} />
+            </button>
+            <span className="topbar-brand">
+              <span className="brand-mark">
+                <Radio size={17} />
+              </span>
+              <strong>Smart Presence</strong>
+            </span>
+            <span className="breadcrumb-muted">Faculty portal</span>
+            <ChevronRight size={14} className="breadcrumb-chevron" />
+            <span className="breadcrumb-current">{view}</span>
+          </div>
+
+          <div className="topbar-right">
+            <label className="top-search">
+              <Search size={16} />
+              <input
+                value={search}
+                onChange={(event) => setSearch(event.target.value)}
+                placeholder="Search classes, subjects, or tokens..."
+                aria-label="Search classes, subjects, or tokens"
+              />
+            </label>
+            <button
+              type="button"
+              className={`demo-indicator ${demoMode ? "is-demo" : "is-live"}`}
+              onClick={toggleModeFromTopbar}
+              title={demoMode ? "Click to switch to Live API" : "Click to switch to Demo Mode"}
+            >
+              <span />
+              {demoMode ? "Demo mode" : "Live API"}
+            </button>
+            <button className="icon-button notification-button" aria-label="Notifications" onClick={() => setToast("All systems synced")}>
+              <Bell size={18} />
+              <i />
+            </button>
+            <div className="top-profile">
+              <div className="profile-avatar small">{facultyInitials}</div>
+              <div>
+                <strong>{faculty.faculty_name}</strong>
+                <span>{faculty.email}</span>
+              </div>
+              <ChevronDown size={15} className="top-profile-chevron" />
+            </div>
+            <button className="icon-button top-signout" onClick={() => signOut("Signed out")} aria-label="Sign out" title="Sign out">
+              <LogOut size={16} />
+            </button>
+            {primaryAssignment && (
+              <button
+                className="button-primary quick-session"
+                onClick={() => beginSession(primaryAssignment)}
+                disabled={startingId !== null}
+              >
+                <Plus size={16} />
+                <span>Start Quick Session</span>
+              </button>
+            )}
+          </div>
+        </header>
+
+        <main className="page-content">
+          {view === "Overview" && (
+            <>
+              <div className="page-heading">
+                <div>
+                  <div className="eyebrow">
+                    <span className="eyebrow-dot" />
+                    FACULTY PORTAL
+                  </div>
+                  <h1>Welcome, {faculty.faculty_name}</h1>
+                  <p>Here&apos;s your teaching schedule and attendance at a glance.</p>
+                </div>
+                <div className="date-display">
+                  <CalendarDays size={17} />
+                  <span>{today}</span>
+                </div>
+              </div>
+
+              {primaryAssignment ? (
+                <section className="overview-hero" aria-label="Active or next class">
+                  <div className="hero-copy">
+                    <div className="hero-status">
+                      <span className="status-dot" />
+                      {session?.status === "OPEN" ? "SESSION OPEN" : "READY TO START"}
+                    </div>
+                    <p className="hero-kicker">{session?.status === "OPEN" ? "ACTIVE CLASS" : "NEXT ON YOUR SCHEDULE"}</p>
+                    <h2>
+                      {primaryAssignment.subject_id} · {primaryAssignment.subject_name}
+                    </h2>
+                    <p className="hero-details">
+                      {primaryAssignment.room_no} · {classLabel(primaryAssignment)}
+                      {primaryAssignment.lab_batch ? ` · Lab Batch ${primaryAssignment.lab_batch}` : ""}
+                    </p>
+                    <div className="hero-time">
+                      <Clock3 size={15} />
+                      {primaryAssignment.class_day} · {primaryAssignment.start_time} – {primaryAssignment.end_time}
+                    </div>
+                    <button
+                      className="button-primary hero-action"
+                      disabled={startingId !== null}
+                      onClick={() => (session?.status === "OPEN" ? navigate("Live Session") : beginSession(primaryAssignment))}
+                    >
+                      {session?.status === "OPEN" ? "Open live session" : "Start attendance session"}
+                      <ArrowRight size={16} />
+                    </button>
+                  </div>
+
+                  <div className="hero-pass">
+                    <div className="hero-qr" ref={view === "Overview" ? qrContainerRef : undefined}>
+                      {session?.status === "OPEN" ? (
+                        qrImageUrl ? (
+                          <img src={qrImageUrl} alt="Session QR code" className="qr-image" />
+                        ) : (
+                          <QRCodeSVG
+                            value={session.session_token}
+                            size={116}
+                            level="H"
+                            includeMargin
+                            fgColor="#18181b"
+                            bgColor="#ffffff"
+                          />
+                        )
+                      ) : demoMode ? (
+                        <QRCodeSVG
+                          value="DEMO-SESSION-001"
+                          size={116}
+                          level="H"
+                          includeMargin
+                          fgColor="#18181b"
+                          bgColor="#ffffff"
+                        />
+                      ) : (
+                        <div className="hero-qr-placeholder" aria-label="No active QR code">
+                          <QrCode size={32} />
+                          <span>No Active QR</span>
+                        </div>
+                      )}
+                    </div>
+                    <strong>
+                      {session?.status === "OPEN"
+                        ? "QR Attendance Active"
+                        : demoMode
+                          ? "Your next session"
+                          : "No active session"}
+                    </strong>
+                    <span className="hero-started">
+                      {session?.status === "OPEN"
+                        ? `Started ${formatShortTime(session.started_at)}`
+                        : `Starts at ${primaryAssignment.start_time}`}
+                    </span>
+                    {session?.status === "OPEN" ? (
+                      <>
+                        <span className="hero-token">{session.session_token}</span>
+                        <div className="hero-pass-actions">
+                          <button
+                            type="button"
+                            className="hero-projector"
+                            onClick={() => {
+                              setProjector(true)
+                              navigate("Live Session")
+                            }}
+                          >
+                            Projector Mode
+                          </button>
+                          <button type="button" className="hero-projector" onClick={downloadQrPng}>
+                            <Download size={12} />
+                            Download QR
+                          </button>
+                        </div>
+                        <button className="button-danger hero-close" onClick={() => setConfirmClose(true)}>
+                          Close Session
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <span className={`hero-token ${demoMode ? "" : "hero-token-empty"}`}>
+                          {demoMode ? "DEMO-SESSION-001" : "Start session to generate QR"}
+                        </span>
+                        <button
+                          type="button"
+                          className="hero-projector"
+                          disabled={startingId !== null}
+                          onClick={() => void beginSession(primaryAssignment)}
+                        >
+                          Start for Projector
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </section>
+              ) : (
+                <section className="no-session-card">
+                  <div className="no-session-icon">
+                    <BookOpen size={23} />
+                  </div>
+                  <h2>No teaching assignments loaded</h2>
+                  <p>
+                    {demoMode
+                      ? "No assignments available."
+                      : "Your backend has not returned any teaching assignments yet, or /faculty/assignments is unavailable."}
+                  </p>
+                </section>
+              )}
+
+              <section className="stats-grid" aria-label="Attendance summary">
+                <article className="stat-card">
+                  <div className="stat-top">
+                    <span>Active sessions</span>
+                    <span className="stat-icon active-icon">
+                      <Radio size={17} />
+                    </span>
+                  </div>
+                  <div className="stat-value">{session?.status === "OPEN" ? "01" : "00"}</div>
+                  <div className="stat-note">
+                    <span className="stat-live-dot" />
+                    {session?.status === "OPEN" ? "1 session in progress" : "No sessions running"}
+                  </div>
+                </article>
+                <article className="stat-card">
+                  <div className="stat-top">
+                    <span>Assigned classes</span>
+                    <span className="stat-icon schedule-icon">
+                      <CalendarDays size={17} />
+                    </span>
+                  </div>
+                  <div className="stat-value">{String(assignmentsList.length).padStart(2, "0")}</div>
+                  <div className="stat-note">
+                    <span className="note-accent">{assignmentsList.length} scheduled</span>
+                    <span> · this week</span>
+                  </div>
+                </article>
+                <article className="stat-card">
+                  <div className="stat-top">
+                    <span>Enrolled students</span>
+                    <span className="stat-icon students-icon">
+                      <Users size={17} />
+                    </span>
+                  </div>
+                  <div className="stat-value">{studentCount}</div>
+                  <div className="stat-note">Across Smart Presence</div>
+                </article>
+                <article className="stat-card">
+                  <div className="stat-top">
+                    <span>Average attendance</span>
+                    <span className="stat-icon attendance-icon">
+                      <BarChart3 size={17} />
+                    </span>
+                  </div>
+                  <div className="stat-value">
+                    {averageAttendance}
+                    <span className="stat-percent">%</span>
+                  </div>
+                  <div className="stat-note">
+                    <span className="trend-up">
+                      <ArrowRight size={13} /> {historyList.length} sessions
+                    </span>
+                    <span> recorded</span>
+                  </div>
+                </article>
+              </section>
+
+              <section className="section-block teaching-section">
+                <div className="section-heading">
+                  <div>
+                    <div className="section-title-row">
+                      <h2>01. Teaching Assignments</h2>
+                      <span className="count-chip">{String(filteredAssignments.length).padStart(2, "0")}</span>
+                    </div>
+                    <p>Your scheduled classes</p>
+                  </div>
+                  <button className="text-button" onClick={() => navigate("My Classes & Schedule")}>
+                    View full schedule
+                    <ArrowRight size={15} />
+                  </button>
+                </div>
+                <div className="assignment-grid">
+                  {filteredAssignments.slice(0, 2).map((item) => (
+                    <AssignmentCard key={item.assignment_id} item={item} onStart={beginSession} />
+                  ))}
+                  {filteredAssignments.length === 0 && <p className="empty-inline">No assignments match your search.</p>}
+                </div>
+              </section>
+
+              <section className="section-block schedule-section">
+                <div className="section-heading">
+                  <div>
+                    <div className="section-title-row">
+                      <h2>Upcoming this week</h2>
+                      <span className="mini-calendar-label">
+                        <CalendarDays size={13} /> WEEKLY SCHEDULE
+                      </span>
+                    </div>
+                    <p>Your next classes across all sections</p>
+                  </div>
+                  <button className="icon-button outlined-icon" aria-label="Previous week">
+                    <ChevronLeft size={17} />
+                  </button>
+                </div>
+                <div className="schedule-strip">
+                  {filteredAssignments.map((item, index) => (
+                    <div className="schedule-row" key={`schedule-${item.assignment_id}`}>
+                      <div className="schedule-date">
+                        <span>{item.class_day.slice(0, 3).toUpperCase()}</span>
+                        <strong>{15 + index}</strong>
+                      </div>
+                      <div className="schedule-time">
+                        {item.start_time}
+                        <span>{item.end_time}</span>
+                      </div>
+                      <div className="schedule-subject">
+                        <strong>{item.subject_name}</strong>
+                        <span>
+                          {item.subject_id} <i /> {classLabel(item)} <i /> {item.lab_batch ? `Lab ${item.lab_batch}` : "Lecture"}
+                        </span>
+                      </div>
+                      <div className="schedule-room">{item.room_no}</div>
+                      <button className="schedule-arrow" aria-label={`Start ${item.subject_name}`} onClick={() => beginSession(item)}>
+                        <ArrowRight size={16} />
+                      </button>
+                    </div>
+                  ))}
+                  {filteredAssignments.length === 0 && <div className="empty-row">No scheduled classes found.</div>}
+                </div>
+              </section>
+            </>
+          )}
+
+          {view === "My Classes & Schedule" && (
+            <>
+              <div className="page-heading">
+                <div>
+                  <div className="eyebrow">
+                    <span className="eyebrow-dot" />
+                    YOUR TEACHING LOAD
+                  </div>
+                  <h1>My classes &amp; schedule</h1>
+                  <p>Manage your teaching assignments and start taking attendance.</p>
+                </div>
+                <div className="date-display">
+                  <CalendarDays size={17} />
+                  Academic year 2025–26
+                </div>
+              </div>
+
+              <section className="section-block class-list-section">
+                <div className="section-heading">
+                  <div>
+                    <div className="section-title-row">
+                      <h2>All teaching assignments</h2>
+                      <span className="count-chip">{String(filteredAssignments.length).padStart(2, "0")}</span>
+                    </div>
+                    <p>Classes assigned to you this semester</p>
+                  </div>
+                  <button
+                    className="text-button"
+                    onClick={() => {
+                      void loadWorkspace(demoMode, faculty)
+                      setToast("Schedule synced just now")
+                    }}
+                  >
+                    Sync schedule <ArrowRight size={15} />
+                  </button>
+                </div>
+                <div className="assignment-grid all-assignments">
+                  {filteredAssignments.map((item) => (
+                    <AssignmentCard key={item.assignment_id} item={item} onStart={beginSession} />
+                  ))}
+                  {filteredAssignments.length === 0 && <p className="empty-inline">No assignments available.</p>}
+                </div>
+              </section>
+            </>
+          )}
+
+          {view === "Live Session" && (
+            <>
+              <div className="page-heading live-heading">
+                <div>
+                  <div className="eyebrow">
+                    <span className={`eyebrow-dot ${session?.status === "CLOSED" ? "dot-closed" : ""}`} />
+                    LIVE ATTENDANCE SESSION
+                  </div>
+                  <h1>{selectedAssignment?.subject_name ?? "Attendance session"}</h1>
+                  <p>
+                    {selectedAssignment
+                      ? `${selectedAssignment.subject_id} · ${classLabel(selectedAssignment)} · ${
+                          selectedAssignment.lab_batch ? `Lab Batch ${selectedAssignment.lab_batch}` : "Full Class Lecture"
+                        } · ${selectedAssignment.room_no}`
+                      : "No session selected yet. Start from an assignment to begin."}
+                  </p>
+                </div>
+                <div className="session-header-status">
+                  <StatusPill status={session?.status ?? "CLOSED"} />
+                  <span>Session {session ? `#${session.session_id}` : "—"}</span>
+                </div>
+              </div>
+
+              {session && selectedAssignment ? (
+                <>
+                  <div className="session-layout">
+                    <section className={`qr-panel ${projector ? "projector-mode" : ""}`}>
+                      <div className="qr-panel-header">
+                        <div>
+                          <div className="panel-kicker">STUDENT CHECK-IN</div>
+                          <h2>Scan to mark attendance</h2>
+                          <p>Students can scan this code using the Smart Presence app.</p>
+                        </div>
+                        <button className={`projector-toggle ${projector ? "is-on" : ""}`} onClick={() => setProjector(!projector)}>
+                          <span className="projector-switch">
+                            <i />
+                          </span>
+                          <span>Projector mode</span>
+                        </button>
+                      </div>
+
+                      <div className="qr-center">
+                        <div className="qr-frame" ref={view === "Live Session" ? qrContainerRef : undefined}>
+                          {qrImageUrl && session.status === "OPEN" ? (
+                            <img
+                              src={qrImageUrl}
+                              alt="Attendance Session QR Code"
+                              className="qr-image"
+                              style={{ width: projector ? 248 : 210, height: projector ? 248 : 210 }}
+                            />
+                          ) : (
+                            <>
+                              <QRCodeSVG
+                                value={session.session_token}
+                                size={projector ? 248 : 210}
+                                level="H"
+                                includeMargin
+                                fgColor="#172554"
+                                bgColor="#ffffff"
+                              />
+                              <div className="qr-center-mark">
+                                <Radio size={17} />
+                              </div>
+                            </>
+                          )}
+                        </div>
+                        <div className="token-label">SESSION TOKEN</div>
+                        <button className="token-pill" onClick={copyToken}>
+                          <span>{session.session_token}</span>
+                          {copied ? <Check size={15} /> : <Copy size={15} />}
+                        </button>
+                        {session.status === "OPEN" && (
+                          <button type="button" className="button-secondary qr-download-btn" onClick={downloadQrPng}>
+                            <Download size={14} />
+                            Download QR
+                          </button>
+                        )}
+                        <div className="qr-helper">
+                          <ShieldCheck size={15} />
+                          Unique to this class session
+                        </div>
+                      </div>
+
+                      <div className="qr-panel-footer">
+                        <div className="timer-block">
+                          <span className="footer-label">SESSION DURATION</span>
+                          <strong>{elapsedLabel}</strong>
+                        </div>
+                        <div className="future-indicator">
+                          <span className="future-dot" />
+                          <span>
+                            <strong>{demoMode ? "Demo Mode" : "Live Polling"}</strong>
+                            <small>{demoMode ? "Simulated roster" : "Syncing every 4s"}</small>
+                          </span>
+                          <Wifi size={16} />
+                        </div>
+                      </div>
+                    </section>
+
+                    <section className="roster-panel">
+                      <div className="roster-heading">
+                        <div>
+                          <div className="panel-kicker">02. LIVE ATTENDANCE ROSTER</div>
+                          <h2>Student attendance</h2>
+                          <p>{demoMode ? "Updates as students check in" : "Polling live FastAPI roster every 4 seconds"}</p>
+                        </div>
+                        <button className="icon-button outlined-icon" aria-label="Roster options">
+                          <MoreHorizontal size={18} />
+                        </button>
+                      </div>
+
+                      <div className="roster-progress">
+                        <div className="progress-label">
+                          <span>
+                            <strong>{presentCount}</strong> / {totalStudents} marked present
+                          </span>
+                          <span>{presentPercent}%</span>
+                        </div>
+                        <div className="progress-track">
+                          <div style={{ width: `${presentPercent}%` }} />
+                        </div>
+                        <div className="roster-counts">
+                          <span>
+                            <i className="count-present-dot" />
+                            {presentCount} present
+                          </span>
+                          <span>
+                            <i className="count-pending-dot" />
+                            {pendingCount} pending
+                          </span>
+                          <span>
+                            <i className="count-absent-dot" />
+                            {absentCount} absent
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="roster-tools">
+                        <div className="roster-tabs">
+                          {(["All", "PRESENT", "PENDING", "ABSENT"] as RosterFilter[]).map((item) => {
+                            const label =
+                              item === "All"
+                                ? `All (${totalStudents})`
+                                : item === "PRESENT"
+                                  ? `Present (${presentCount})`
+                                  : item === "PENDING"
+                                    ? `Pending (${pendingCount})`
+                                    : `Absent (${absentCount})`
+                            return (
+                              <button
+                                key={item}
+                                className={filter === item ? "roster-tab active" : "roster-tab"}
+                                onClick={() => setFilter(item)}
+                              >
+                                {label}
+                              </button>
+                            )
+                          })}
+                        </div>
+                        <label className="search-field">
+                          <Search size={15} />
+                          <input
+                            value={query}
+                            onChange={(event) => setQuery(event.target.value)}
+                            placeholder="Search students"
+                            aria-label="Search students"
+                          />
+                          <kbd>⌘ K</kbd>
+                        </label>
+                      </div>
+
+                      <AttendanceTable students={students} filter={filter} query={query} />
+
+                      {session.status === "OPEN" ? (
+                        <button className="button-danger close-session-button" onClick={() => setConfirmClose(true)}>
+                          <X size={16} />
+                          Close Session &amp; Auto-Mark Absent
+                        </button>
+                      ) : (
+                        <div className="closed-session-note">
+                          <CheckCircle2 size={17} />
+                          Session closed · QR code invalidated
+                        </div>
+                      )}
+                    </section>
+                  </div>
+                  <div className="session-note">
+                    <CircleHelp size={15} />
+                    <span>
+                      Students are marked absent only when you close the session. Any pending students who haven&apos;t checked in will be marked automatically.
+                    </span>
+                  </div>
+                </>
+              ) : (
+                <div className="no-session-card">
+                  <div className="no-session-icon">
+                    <Radio size={23} />
+                  </div>
+                  <h2>Ready to take attendance?</h2>
+                  <p>Choose one of your teaching assignments to create a live session and display a QR code for your students.</p>
+                  <button className="button-primary" onClick={() => navigate("My Classes & Schedule")}>
+                    View my assignments
+                    <ArrowRight size={15} />
+                  </button>
+                </div>
+              )}
+            </>
+          )}
+
+          {view === "Attendance History & Reports" && (
+            <>
+              <div className="page-heading">
+                <div>
+                  <div className="eyebrow">
+                    <span className="eyebrow-dot" />
+                    ATTENDANCE RECORDS
+                  </div>
+                  <h1>History &amp; reports</h1>
+                  <p>Review past attendance sessions and export your records.</p>
+                </div>
+                <button className="button-primary export-button" onClick={exportCsv}>
+                  <ArrowDownToLine size={16} />
+                  Export CSV
+                </button>
+              </div>
+
+              <section className="history-card">
+                <div className="history-toolbar">
+                  <div>
+                    <h2>Session history</h2>
+                    <p>{visibleHistory.length} attendance sessions recorded</p>
+                  </div>
+                  <div className="history-controls">
+                    <label className="history-search">
+                      <Search size={15} />
+                      <input
+                        value={search}
+                        onChange={(event) => setSearch(event.target.value)}
+                        placeholder="Search sessions"
+                        aria-label="Search sessions"
+                      />
+                    </label>
+                    <label className="history-filter">
+                      <Filter size={14} />
+                      <select value={historyFilter} onChange={(event) => setHistoryFilter(event.target.value)} aria-label="Filter history">
+                        <option>All sessions</option>
+                        <option>This week</option>
+                      </select>
+                      <ChevronDown size={14} />
+                    </label>
+                  </div>
+                </div>
+
+                <div className="table-wrap">
+                  <table className="history-table">
+                    <thead>
+                      <tr>
+                        <th>DATE</th>
+                        <th>SUBJECT</th>
+                        <th>CLASS</th>
+                        <th>TIME</th>
+                        <th>ATTENDANCE</th>
+                        <th>STATUS</th>
+                        <th />
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {visibleHistory.map((row) => {
+                        const total = row.total_eligible ?? row.present + row.absent
+                        const pct = total > 0 ? Math.round((row.present / total) * 100) : 0
+                        const subjectCode =
+                          row.subject_id ?? assignmentsList.find((item) => item.assignment_id === row.assignment_id)?.subject_id
+                        return (
+                          <tr key={row.session_id}>
+                            <td>
+                              <strong>{formatDate(row.session_date)}</strong>
+                            </td>
+                            <td>
+                              <div className="history-subject">
+                                <strong>{row.subject_name}</strong>
+                                <span>{subjectCode}</span>
+                              </div>
+                            </td>
+                            <td>
+                              <div className="history-class">
+                                <strong>{row.branch_section}</strong>
+                                <span>{row.lab_batch ? `Lab Batch ${row.lab_batch}` : "Full Class Lecture"}</span>
+                              </div>
+                            </td>
+                            <td className="history-time">
+                              {formatShortTime(row.started_at)}
+                              <span> – </span>
+                              {formatShortTime(row.closed_at)}
+                            </td>
+                            <td>
+                              <div className="attendance-cell">
+                                <span>
+                                  {row.present} / {total}
+                                </span>
+                                <div className="tiny-progress">
+                                  <i style={{ width: `${pct}%` }} />
+                                </div>
+                              </div>
+                            </td>
+                            <td>
+                              <StatusPill status={row.status} />
+                            </td>
+                            <td>
+                              <button className="row-detail-button" onClick={() => setDrawer(row)} aria-label={`View session ${row.session_id}`}>
+                                <ChevronRight size={17} />
+                              </button>
+                            </td>
+                          </tr>
+                        )
+                      })}
+                      {visibleHistory.length === 0 && (
+                        <tr>
+                          <td colSpan={7} className="empty-row">
+                            No attendance sessions found.
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div className="history-pagination">
+                  <span>
+                    Showing <strong>{visibleHistory.length}</strong> of {historyList.length} sessions
+                  </span>
+                  <div>
+                    <button className="pagination-button" aria-label="Previous page">
+                      <ChevronLeft size={15} />
+                    </button>
+                    <button className="pagination-current">1</button>
+                    <button className="pagination-button" aria-label="Next page">
+                      <ChevronRight size={15} />
+                    </button>
+                  </div>
+                </div>
+              </section>
+
+              <div className="report-callout">
+                <div className="report-icon">
+                  <Sparkles size={18} />
+                </div>
+                <div>
+                  <strong>Attendance insights</strong>
+                  <span>
+                    Average recorded attendance across sessions is <b>{averageAttendance}%</b>.
+                  </span>
+                </div>
+                <button onClick={() => setToast("More insights are coming soon")}>
+                  View insights
+                  <ArrowRight size={14} />
+                </button>
+              </div>
+            </>
+          )}
+        </main>
+
+        <footer className="app-footer">
+          <span>© 2026 Smart Presence</span>
+          <span>
+            <span className="footer-status-dot" />
+            {demoMode ? "Demo environment active" : "Connected to Smart Presence API"}
+          </span>
+          <button onClick={() => setToast("Help center is coming soon")}>
+            Help &amp; support <ArrowRight size={13} />
+          </button>
+        </footer>
+      </div>
+
+      {mobileNav && <button className="mobile-backdrop" aria-label="Close navigation" onClick={() => setMobileNav(false)} />}
+
+      {confirmClose && selectedAssignment && (
+        <div
+          className="modal-backdrop"
+          role="presentation"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setConfirmClose(false)
+          }}
+        >
+          <section className="confirm-modal" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-description">
+            <div className="confirm-icon">
+              <X size={20} />
+            </div>
+            <h2 id="confirm-title">Close this attendance session?</h2>
+            <p id="confirm-description">
+              All remaining eligible students in{" "}
+              <strong>{selectedAssignment.lab_batch ? `Lab Batch ${selectedAssignment.lab_batch}` : classLabel(selectedAssignment)}</strong> will be
+              marked ABSENT. The session QR code will be invalidated and students won&apos;t be able to check in.
+            </p>
+            <div className="confirm-summary">
+              <span>Students present</span>
+              <strong>
+                {presentCount} of {totalStudents}
+              </strong>
+              <span>Will be marked absent</span>
+              <strong>{Math.max(0, totalStudents - presentCount)} students</strong>
+            </div>
+            <div className="confirm-actions">
+              <button className="button-secondary" onClick={() => setConfirmClose(false)}>
+                Keep session open
+              </button>
+              <button className="button-danger" onClick={endSession}>
+                <X size={15} />
+                Close session
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {drawer && (() => {
+        const drawerTotal = drawer.total_eligible ?? drawer.present + drawer.absent
+        const drawerPct = drawerTotal > 0 ? Math.round((drawer.present / drawerTotal) * 100) : 0
+        return (
+        <div
+          className="drawer-backdrop"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setDrawer(null)
+          }}
+        >
+          <aside className="history-drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+            <div className="drawer-top">
+              <button className="icon-button outlined-icon" onClick={() => setDrawer(null)} aria-label="Close details">
+                <ArrowLeft size={17} />
+              </button>
+              <span>SESSION DETAILS</span>
+              <button className="icon-button outlined-icon" onClick={() => setDrawer(null)} aria-label="Close drawer">
+                <X size={17} />
+              </button>
+            </div>
+            <div className="drawer-body">
+              <div className="drawer-subject-icon">
+                <BookOpen size={21} />
+              </div>
+              <StatusPill status={drawer.status} />
+              <h2 id="drawer-title">{drawer.subject_name}</h2>
+              <p>
+                #{drawer.session_id} · {drawer.session_token}
+              </p>
+              <div className="drawer-metric">
+                <div>
+                  <span>Present</span>
+                  <strong className="drawer-present">{drawer.present}</strong>
+                </div>
+                <div>
+                  <span>Absent</span>
+                  <strong className="drawer-absent">{drawer.absent}</strong>
+                </div>
+                <div>
+                  <span>Attendance</span>
+                  <strong>{drawerPct}%</strong>
+                </div>
+              </div>
+              <div className="drawer-info">
+                <div>
+                  <span>Date</span>
+                  <strong>{formatDate(drawer.session_date)}</strong>
+                </div>
+                <div>
+                  <span>Class</span>
+                  <strong>{drawer.branch_section}</strong>
+                </div>
+                <div>
+                  <span>Batch</span>
+                  <strong>{drawer.lab_batch ? `Lab Batch ${drawer.lab_batch}` : "Full class"}</strong>
+                </div>
+                <div>
+                  <span>Session time</span>
+                  <strong>
+                    {formatShortTime(drawer.started_at)} – {formatShortTime(drawer.closed_at)}
+                  </strong>
+                </div>
+              </div>
+              <div className="drawer-section-title">Attendance summary</div>
+              <div className="drawer-progress">
+                <i style={{ width: `${drawerPct}%` }} />
+              </div>
+              <p className="drawer-summary">
+                {drawer.present} students attended out of {drawerTotal} enrolled.
+              </p>
+              <button className="button-secondary drawer-export" onClick={exportCsv}>
+                <Download size={15} />
+                Export session report
+              </button>
+            </div>
+          </aside>
+        </div>
+        )
+      })()}
+
+      {toast && (
+        <div className="toast-message" role="status">
+          <CheckCircle2 size={17} />
+          {toast}
+          <button aria-label="Dismiss message" onClick={() => setToast("")}>
+            <X size={14} />
+          </button>
+        </div>
+      )}
+    </div>
+  )
+}

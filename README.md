@@ -4,23 +4,22 @@
 
 ## 📌 Overview
 
-Smart Presence is an attendance management project designed to make classroom attendance more convenient and organized.
+Smart Presence is an attendance management project built to make classroom attendance more convenient, accurate, and organized.
 
-The project uses a Python backend and PostgreSQL database to manage students, faculty, classes, subjects, teaching assignments, attendance sessions, and attendance records.
-
-QR-code-based attendance is part of the current development. A mobile application and additional verification methods are planned for future development.
+The project currently provides a **FastAPI** backend connected to a **PostgreSQL** database to authenticate faculty and students, manage attendance sessions, generate session QR codes, and record student attendance. A mobile application and additional proximity/biometric verification methods are planned for future development.
 
 ## ✨ Features
 
-### Current Development
+### Implemented (Backend)
 
-- FastAPI backend
-- PostgreSQL database integration
-- Student and faculty management
-- Class and subject management
-- Teaching assignment management
-- Attendance session management
-- QR-code-based attendance workflow
+- **FastAPI REST API** with interactive OpenAPI/Swagger documentation
+- **PostgreSQL integration** using `psycopg`
+- **Role-based JWT authentication** (`faculty` and `student`) with `bcrypt` password verification
+- **Attendance session lifecycle**:
+  - Faculty can open a QR-based attendance session for an assigned class/lab batch
+  - Automatic QR-code PNG generation and retrieval for active sessions
+  - Students can mark themselves `PRESENT` using the session token, validated against their `class_id` and `lab_batch` (with duplicate submission protection)
+  - Closing a session automatically marks remaining eligible students `ABSENT`, records `closed_at`, and deletes the temporary QR image
 
 ### Planned Features
 
@@ -28,7 +27,7 @@ QR-code-based attendance is part of the current development. A mobile applicatio
 - Smartphone biometric authentication using supported device APIs
 - Bluetooth Low Energy (BLE) proximity verification
 - Attendance history and reports
-- Improved attendance verification and session security
+- Improved session security (e.g., expiring/rotating QR tokens)
 
 *Feature availability depends on implementation and testing progress.*
 
@@ -36,34 +35,65 @@ QR-code-based attendance is part of the current development. A mobile applicatio
 
 | Technology | Purpose |
 |---|---|
-| Python | Backend programming |
+| Python | Backend programming language |
 | FastAPI | Backend API framework |
+| Uvicorn | ASGI server |
 | PostgreSQL | Relational database |
-| Psycopg | PostgreSQL connectivity |
-| QR codes | Attendance workflow |
-| React Native | Planned mobile application |
-| Expo | Planned mobile development environment |
-| Bluetooth Low Energy | Planned proximity verification |
+| Psycopg | PostgreSQL database adapter |
+| `python-jose` | JWT token creation and verification |
+| `bcrypt` | Password hashing and verification |
+| `qrcode` / Pillow | Session QR-code image generation |
+| `python-dotenv` | Environment variable loading from `.env` |
+| React Native & Expo | Planned mobile application |
+| Bluetooth Low Energy (BLE) | Planned proximity verification |
 
 ## 📂 Project Structure
 
 ```text
-smart_presence/
+Smart-Presence/
 ├── backend/
-│   ├── __pycache__/       # Generated Python cache
-│   ├── qr_codes/          # Generated QR-code images
-│   └── main.py            # FastAPI application
+│   ├── qr_codes/          # Generated QR-code PNGs (created at runtime, gitignored)
+│   ├── database.py        # PostgreSQL connection setup
+│   └── main.py            # FastAPI application and API endpoints
 ├── database/
 │   ├── sample_data.sql    # Sample database records
-│   └── schema.sql         # Database schema
+│   └── schema.sql         # PostgreSQL database schema
+├── .gitignore
 └── README.md
 ```
+
+## 🗄️ Database Schema
+
+Defined in `database/schema.sql`, the PostgreSQL schema includes:
+
+| Table | Description |
+|---|---|
+| `faculty` | Faculty accounts (`faculty_id`, `teacher_name`, `email`, `password_hash`) |
+| `subjects` | Course subjects (`subject_id`, `subject_name`) |
+| `classes` | Class sections (`class_id`, `branch`, `section`) |
+| `students` | Student records (`enrollment_no`, `student_name`, `roll_no`, `class_id`, `lab_batch`, `password_hash`) |
+| `teaching_assignment` | Links faculty, classes, subjects, schedules, rooms, and optional `lab_batch` |
+| `attendance_session` | Session metadata (`session_id`, `assignment_id`, `session_token`, `session_date`, `started_at`, `closed_at`, `status`) |
+| `attendance` | Attendance records (`attendance_id`, `session_id`, `enrollment_no`, `status`, `marked_at`) |
+
+## 🔌 API Endpoints
+
+All protected endpoints expect an `Authorization: Bearer <access_token>` header obtained from `/auth/login`.
+
+| Method | Endpoint | Access | Description |
+|---|---|---|---|
+| `GET` | `/` | Public | Backend health/welcome message |
+| `GET` | `/students/count` | Public | Returns total student count |
+| `POST` | `/auth/login` | Public | Authenticates `faculty` (via `email`) or `student` (via `enrollment_no`) and returns a JWT |
+| `GET` | `/protected` | Authenticated | Returns decoded JWT payload |
+| `POST` | `/attendance/session/start` | Faculty | Starts an `OPEN` attendance session for `assignment_id` and generates its QR code |
+| `GET` | `/attendance/session/qr/{token}` | Faculty | Returns the generated QR-code PNG (`image/png`) for the session |
+| `POST` | `/student/attendance/mark` | Student | Marks the student `PRESENT` for an `OPEN` session matching their class/lab batch |
+| `POST` | `/attendance/session/close` | Faculty | Marks remaining eligible students `ABSENT`, sets session to `CLOSED`, and removes the QR image |
 
 ## ⚙️ Getting Started
 
 ### Prerequisites
-
-Install the following software:
 
 - Python 3
 - PostgreSQL
@@ -71,37 +101,38 @@ Install the following software:
 
 ### 1. Clone the Repository
 
-After the repository is published on GitHub, run:
-
 ```bash
-git clone https://github.com/YOUR-USERNAME/smart-presence.git
-cd smart-presence
+git clone https://github.com/madhavr432/Smart-Presence.git
+cd Smart-Presence
 ```
 
-Replace `YOUR-USERNAME` with your GitHub username.
+### 2. Create and Activate a Virtual Environment
 
-### 2. Create a Virtual Environment
+On Windows (PowerShell):
 
-On Windows:
-
-```bash
+```powershell
 python -m venv venv
-venv\Scripts\activate
+.\venv\Scripts\Activate.ps1
+```
+
+On Windows (Command Prompt):
+
+```cmd
+python -m venv venv
+venv\Scripts\activate.bat
 ```
 
 ### 3. Install Dependencies
 
-Install the packages listed in `requirements.txt`:
+Install the backend dependencies (the repository does not currently include a `requirements.txt` file):
 
 ```bash
-pip install -r requirements.txt
+pip install fastapi uvicorn psycopg python-jose qrcode[pil] bcrypt python-dotenv
 ```
 
 ### 4. Configure Environment Variables
 
-Create a local `.env` file using the variable names expected by the backend.
-
-Typical settings include:
+Create a `.env` file in the project root with the variables expected by `backend/main.py` and `backend/database.py`:
 
 ```dotenv
 SECRET_KEY=your_random_secret_key
@@ -113,78 +144,62 @@ DB_USER=your_database_user
 DB_PASSWORD=your_database_password
 ```
 
-Use your own local values. Never publish real passwords, secret keys, or database credentials.
+Use your own local values and never commit `.env` to version control.
 
 ### 5. Set Up the Database
 
-Create a PostgreSQL database named `smart_presence`.
-
-From the project root, apply the database schema:
+Create a PostgreSQL database named `smart_presence`, then apply the schema from the project root:
 
 ```bash
 psql -U postgres -d smart_presence -f database/schema.sql
 ```
 
-Enter your PostgreSQL password when prompted.
-
 ### 6. Load Sample Data (Optional)
 
-To insert sample records into a development database, run:
+To insert sample development records into an empty database:
 
 ```bash
 psql -U postgres -d smart_presence -f database/sample_data.sql
 ```
 
-Review the script before executing it. Use sample data only in a database prepared for that script to avoid duplicate records or conflicting IDs.
+Review the script before running it to avoid duplicate records or conflicting IDs.
 
 ### 7. Run the Backend
 
-If the FastAPI application entry point is `backend/main.py`, run the following from the project root:
+Because `backend/main.py` imports `database` directly (`from database import conn`), run Uvicorn from inside the `backend/` directory:
 
 ```bash
-uvicorn backend.main:app --reload
+cd backend
+uvicorn main:app --reload
 ```
 
-Open the API documentation at:
+Open the interactive API docs at:
 
 http://127.0.0.1:8000/docs
 
-The exact command may vary depending on the application's configuration.
-
 ## 🔐 Security
 
-- Keep environment variables and credentials private.
-- Never commit a real `.env` file.
-- Use strong, randomly generated application secrets.
-- Do not publish personal student or faculty information.
-- Use fictional data for development and demonstrations.
-- Validate attendance sessions on the backend.
-- Design QR tokens to prevent unauthorized reuse.
+- Keep `.env`, secret keys, and database credentials private (`.env` is gitignored).
+- Use strong, randomly generated values for `SECRET_KEY`.
+- Store only `bcrypt`-hashed passwords in the database; never store plaintext passwords.
+- Do not publish real personal student or faculty data; use fictional data for development and demos.
+- Enforce role, assignment ownership, class/lab-batch eligibility, and session state checks on the backend.
 - Use smartphone biometric APIs rather than collecting raw fingerprint data.
 
 ## 🗺️ Development Roadmap
 
 - [x] Initial project structure
-- [x] PostgreSQL database setup
-- [x] Backend development
-- [x] QR-code workflow development and testing
-- [ ] Complete backend API verification
-- [ ] Develop the React Native mobile application
+- [x] PostgreSQL database schema & sample data
+- [x] Core FastAPI backend & JWT authentication
+- [x] QR-code attendance session workflow
+- [ ] Complete end-to-end backend API verification & automated tests
+- [ ] Add `requirements.txt` / dependency lockfile
+- [ ] Develop the React Native mobile application (Expo)
 - [ ] Connect the mobile application to the backend
-- [ ] Explore Bluetooth Low Energy proximity verification
+- [ ] Explore Bluetooth Low Energy (BLE) proximity verification
 - [ ] Add smartphone biometric authentication
 - [ ] Implement attendance history and reports
 - [ ] Test the complete system on Android devices
-
-*Update the checklist as features are completed and verified.*
-
-## 🎯 Project Goals
-
-- Reduce manual attendance work.
-- Maintain centralized attendance records.
-- Improve convenience for students and faculty.
-- Explore QR codes and device-based verification.
-- Build a foundation for a mobile attendance system.
 
 ## 🤝 Contributing
 
