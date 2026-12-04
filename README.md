@@ -214,6 +214,4 @@ Suggestions, bug reports, and improvements are welcome.
 
 A license has not been selected yet. Add a license when you decide how others may use, modify, and distribute this project.
 
----
-
 **Smart Presence — making attendance management smarter, one step at a time.**
