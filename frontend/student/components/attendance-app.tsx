@@ -6,6 +6,7 @@ import {
   Activity,
   ArrowDown,
   ArrowUpRight,
+  Bluetooth,
   BookOpen,
   CalendarDays,
   Camera,
@@ -30,16 +31,21 @@ import {
 import { Button } from "@/components/ui/button"
 import {
   ApiError,
+  BleUnsupportedError,
   enrollBiometricPasskey,
   fetchStudentDashboard,
   isAuthError,
   isPlatformBiometricAvailable,
+  isWebBluetoothSupported,
   login,
   markAttendance,
   requestBiometricAssertion,
+  scanBleProximity,
   verifyToken,
+  type ActiveSessionItem,
   type AttendanceStatus,
   type BiometricProof,
+  type BleProof,
   type HistoryItem,
   type MarkResponse,
   type StudentDashboardData,
@@ -405,6 +411,7 @@ function HomeDashboard({
 }) {
   const [reminderVisible, setReminderVisible] = useState(true)
   const [scheduleFilter, setScheduleFilter] = useState<"auto" | "today" | "all">("auto")
+  const [bleSupported, setBleSupported] = useState<boolean | null>(null)
   const [nowMinutes, setNowMinutes] = useState(() => {
     const now = new Date()
     return now.getHours() * 60 + now.getMinutes()
@@ -421,6 +428,7 @@ function HomeDashboard({
   const displayedSubjects = activeScheduleTab === "today" ? todaySubjects : subjects
 
   useEffect(() => {
+    setBleSupported(isWebBluetoothSupported())
     const intervalId = window.setInterval(() => {
       const now = new Date()
       setNowMinutes(now.getHours() * 60 + now.getMinutes())
@@ -460,9 +468,25 @@ function HomeDashboard({
     },
     {
       title: "BLE proximity",
-      number: "Ready",
-      note: "Classroom beacon nearby",
-      icon: MapPin,
+      number:
+        bleSupported === null
+          ? "Checking…"
+          : activeSession?.ble_required
+            ? bleSupported
+              ? "Beacon Active"
+              : "Unsupported"
+            : bleSupported
+              ? "Web BLE"
+              : "Unsupported",
+      note:
+        bleSupported === null
+          ? "Checking Web Bluetooth"
+          : bleSupported
+            ? "Supported on this browser"
+            : activeSession?.ble_required
+              ? "Beacon Active · iOS Safari / non-BLE"
+              : "iOS Safari / non-BLE",
+      icon: Bluetooth,
       className: "ice",
     },
     {
@@ -731,6 +755,7 @@ function Scanner({
   accessToken,
   demoMode,
   biometricEnrolled,
+  activeSession,
   onPasskeyChanged,
   onAttendanceMarked,
   onSessionExpired,
@@ -738,12 +763,24 @@ function Scanner({
   accessToken: string
   demoMode: boolean
   biometricEnrolled: boolean
+  activeSession: ActiveSessionItem | null
   onPasskeyChanged: () => Promise<void>
   onAttendanceMarked: () => Promise<void>
   onSessionExpired: () => void
 }) {
+  const bleRequired = Boolean(activeSession?.ble_required)
+  const bleStrict = Boolean(activeSession?.ble_strict)
+  const expectedBeaconName = activeSession?.ble_beacon_name ?? null
+  const expectedServiceUuid = activeSession?.ble_service_uuid ?? null
+  const sessionKey = `${activeSession?.session_id ?? "none"}:${bleRequired ? "1" : "0"}`
+
   const [token, setToken] = useState(demoMode ? "DEMO-SESSION-001" : "")
-  const [proximity, setProximity] = useState(true)
+  const [proximity, setProximity] = useState(!bleRequired)
+  const [bleProof, setBleProof] = useState<BleProof | null>(null)
+  const [bleBusy, setBleBusy] = useState(false)
+  const [bleSupported, setBleSupported] = useState<boolean | null>(null)
+  const [bleUnsupportedReason, setBleUnsupportedReason] = useState("")
+  const [bleNotice, setBleNotice] = useState("")
   const [biometric, setBiometric] = useState(false)
   const [biometricProof, setBiometricProof] = useState<BiometricProof | null>(null)
   const [biometricBusy, setBiometricBusy] = useState<"enrolling" | "verifying" | null>(null)
@@ -769,8 +806,10 @@ function Scanner({
   const lastScanAtRef = useRef(0)
   const tokenRef = useRef(token)
   const proximityRef = useRef(proximity)
+  const bleProofRef = useRef<BleProof | null>(bleProof)
   const biometricRef = useRef(biometric)
   const biometricProofRef = useRef<BiometricProof | null>(biometricProof)
+  const prevSessionKeyRef = useRef(sessionKey)
 
   useEffect(() => {
     tokenRef.current = token
@@ -781,12 +820,32 @@ function Scanner({
   }, [proximity])
 
   useEffect(() => {
+    bleProofRef.current = bleProof
+  }, [bleProof])
+
+  useEffect(() => {
     biometricRef.current = biometric
   }, [biometric])
 
   useEffect(() => {
     biometricProofRef.current = biometricProof
   }, [biometricProof])
+
+  useEffect(() => {
+    setBleSupported(isWebBluetoothSupported())
+  }, [])
+
+  useEffect(() => {
+    if (prevSessionKeyRef.current === sessionKey) return
+    prevSessionKeyRef.current = sessionKey
+    bleProofRef.current = null
+    setBleProof(null)
+    const nextProximity = !bleRequired
+    proximityRef.current = nextProximity
+    setProximity(nextProximity)
+    setBleNotice("")
+    setBleUnsupportedReason("")
+  }, [sessionKey, bleRequired])
 
   useEffect(() => {
     if (demoMode) return
@@ -807,6 +866,16 @@ function Scanner({
     setBiometric(false)
     setBiometricProof(null)
   }, [])
+
+  const clearBleProof = useCallback(() => {
+    bleProofRef.current = null
+    setBleProof(null)
+    const nextProximity = !bleRequired
+    proximityRef.current = nextProximity
+    setProximity(nextProximity)
+    setBleNotice("")
+    setBleUnsupportedReason("")
+  }, [bleRequired])
 
   const readyToSubmit =
     Boolean(token.trim()) && proximity && biometric && (demoMode || Boolean(biometricProof))
@@ -853,23 +922,27 @@ function Scanner({
           trimmed,
           accessToken,
           demoMode,
-          biometricProofRef.current ?? undefined
+          biometricProofRef.current ?? undefined,
+          bleProofRef.current ?? undefined
         )
         if (!mountedRef.current) return
         setScanNotice("")
         setResult(response)
         if (response.status === 200) {
           clearBiometricProof()
+          clearBleProof()
           await onAttendanceMarked()
         } else if (response.status === 409) {
           clearBiometricProof()
-        } else if (
-          response.status === 403 &&
-          (!demoMode || /biometric|fingerprint|enroll|passkey|challenge/i.test(response.message))
-        ) {
-          clearBiometricProof()
-          if (!demoMode && /enroll/i.test(response.message)) {
-            await onPasskeyChanged()
+        } else if (response.status === 403) {
+          if (/ble|bluetooth|beacon|proximity/i.test(response.message)) {
+            clearBleProof()
+          }
+          if (!demoMode || /biometric|fingerprint|enroll|passkey|challenge/i.test(response.message)) {
+            clearBiometricProof()
+            if (!demoMode && /enroll/i.test(response.message)) {
+              await onPasskeyChanged()
+            }
           }
         }
       } catch (caught) {
@@ -889,6 +962,7 @@ function Scanner({
     [
       accessToken,
       clearBiometricProof,
+      clearBleProof,
       demoMode,
       onAttendanceMarked,
       onPasskeyChanged,
@@ -1014,11 +1088,15 @@ function Scanner({
                 }
               }, 1600)
 
-              if (proximityRef.current && biometricRef.current) {
+              if (proximityRef.current && biometricRef.current && (demoMode || biometricProofRef.current)) {
                 setScanNotice("QR scanned — submitting attendance…")
                 void submitToken(decoded)
               } else if (!proximityRef.current) {
-                setScanNotice("QR scanned — enable BLE proximity and confirm biometrics to mark attendance")
+                setScanNotice(
+                  biometricRef.current
+                    ? "QR scanned — scan BLE classroom beacon below to verify automatically"
+                    : "QR scanned — scan BLE beacon and confirm biometrics to mark attendance"
+                )
               } else {
                 setScanNotice("QR scanned — confirm biometrics below to verify automatically")
               }
@@ -1053,7 +1131,7 @@ function Scanner({
         )
       }
     }
-  }, [stopCamera, submitToken])
+  }, [demoMode, stopCamera, submitToken])
 
   useEffect(() => {
     mountedRef.current = true
@@ -1070,13 +1148,101 @@ function Scanner({
     }
   }, [demoMode, startCamera, stopCamera])
 
-  function toggleProximity() {
-    setProximity((prev) => {
-      const next = !prev
-      proximityRef.current = next
-      if (next) setError("")
-      return next
-    })
+  async function handleScanBleProximity() {
+    if (bleBusy || loading) return
+    setBleBusy(true)
+    setError("")
+    setBleNotice("")
+    setBleUnsupportedReason("")
+    try {
+      const proof = await scanBleProximity({
+        expectedName: expectedBeaconName,
+        expectedServiceUuid,
+        demoMode,
+      })
+      if (!mountedRef.current) return
+      bleProofRef.current = proof
+      proximityRef.current = true
+      setBleProof(proof)
+      setProximity(true)
+      const rssiLabel = typeof proof.rssi === "number" ? ` (${proof.rssi} dBm)` : ""
+      setBleNotice(`Verified BLE beacon: ${proof.device_name || "BLE Classroom Beacon"}${rssiLabel}`)
+
+      const pendingToken = tokenRef.current.trim()
+      if (pendingToken && biometricRef.current && (demoMode || biometricProofRef.current)) {
+        setBleBusy(false)
+        await submitToken(pendingToken)
+        return
+      }
+    } catch (caught) {
+      if (!mountedRef.current) return
+      const isUnsupported =
+        caught instanceof BleUnsupportedError ||
+        (typeof caught === "object" &&
+          caught !== null &&
+          "unsupported" in caught &&
+          Boolean((caught as { unsupported?: unknown }).unsupported))
+
+      if (isUnsupported) {
+        if (!bleRequired) {
+          const optionalProof: BleProof = { verified: false, supported: false }
+          bleProofRef.current = optionalProof
+          proximityRef.current = true
+          setBleProof(optionalProof)
+          setProximity(true)
+          setBleNotice("Web Bluetooth unavailable on this browser — optional for this session.")
+          return
+        }
+
+        bleProofRef.current = null
+        proximityRef.current = false
+        setBleProof(null)
+        setProximity(false)
+
+        if (bleStrict) {
+          const strictMessage =
+            "This session requires Strict BLE verification (use Android Chrome or Desktop Chrome with Bluetooth enabled)."
+          setBleUnsupportedReason(strictMessage)
+          setError(strictMessage)
+        } else {
+          setBleUnsupportedReason(
+            caught instanceof Error
+              ? caught.message
+              : "Web Bluetooth is not supported in this browser (such as iOS Safari)."
+          )
+        }
+        return
+      }
+
+      if (bleRequired) {
+        bleProofRef.current = null
+        proximityRef.current = false
+        setBleProof(null)
+        setProximity(false)
+      }
+      setError(caught instanceof Error ? caught.message : "Bluetooth beacon scan failed.")
+    } finally {
+      if (mountedRef.current) {
+        setBleBusy(false)
+      }
+    }
+  }
+
+  function handleUseBleFallback() {
+    if (bleBusy || loading || bleStrict) return
+    const fallbackProof: BleProof = { verified: false, supported: false }
+    bleProofRef.current = fallbackProof
+    proximityRef.current = true
+    setBleProof(fallbackProof)
+    setProximity(true)
+    setError("")
+    setBleUnsupportedReason("")
+    setBleNotice("Web Bluetooth unavailable on this browser — using fallback")
+
+    const pendingToken = tokenRef.current.trim()
+    if (pendingToken && biometricRef.current && (demoMode || biometricProofRef.current)) {
+      void submitToken(pendingToken)
+    }
   }
 
   async function handleEnrollFingerprint() {
@@ -1174,7 +1340,7 @@ function Scanner({
       } else if (!pendingToken) {
         setBiometricNotice("Biometric verified — scan a QR code or enter a token to submit.")
       } else {
-        setError("BLE classroom proximity is required before submitting.")
+        setBiometricNotice("Biometric verified — scan the BLE classroom beacon below to verify automatically.")
       }
     } catch (caught) {
       if (!mountedRef.current) return
@@ -1402,6 +1568,13 @@ function Scanner({
         </section>
       )}
 
+      {bleNotice && (
+        <div className="scan-notice" role="status">
+          <Check size={15} />
+          <span>{bleNotice}</span>
+        </div>
+      )}
+
       {biometricNotice && (
         <div className="scan-notice" role="status">
           <Check size={15} />
@@ -1413,16 +1586,69 @@ function Scanner({
         <h3>
           Device readiness <span>{demoMode ? "DEMO" : "DEVICE"}</span>
         </h3>
-        <button className="device-row" type="button" onClick={toggleProximity}>
-          <span className={`device-icon ${proximity ? "ready" : "not-ready"}`}>
-            {proximity ? <Check size={15} /> : <MapPin size={15} />}
+        <button
+          className="device-row"
+          type="button"
+          onClick={() => {
+            void handleScanBleProximity()
+          }}
+          disabled={bleBusy || loading}
+        >
+          <span
+            className={`device-icon ${
+              bleProof?.verified
+                ? "ready"
+                : bleProof && !bleProof.supported
+                  ? "pending"
+                  : proximity
+                    ? "ready"
+                    : bleRequired
+                      ? "not-ready"
+                      : "pending"
+            }`}
+          >
+            {bleProof?.verified ? <Check size={15} /> : <Bluetooth size={15} />}
           </span>
           <span>
             <strong>BLE Classroom Proximity</strong>
-            <small>{proximity ? "Nearby · ready to check" : "Out of range · tap to retry"}</small>
+            <small>
+              {bleBusy
+                ? "Scanning for classroom BLE beacon…"
+                : bleProof?.verified
+                  ? `${bleProof.device_name || "BLE Classroom Beacon"}${
+                      typeof bleProof.rssi === "number" ? ` · ${bleProof.rssi} dBm` : ""
+                    }`
+                  : bleProof && !bleProof.supported
+                    ? "Web Bluetooth unavailable on this browser — using fallback"
+                    : bleRequired
+                      ? expectedBeaconName
+                        ? `Required · Tap to scan "${expectedBeaconName}"`
+                        : "Required · Tap to scan classroom beacon"
+                      : "Optional for this session · Tap to scan BLE"}
+            </small>
           </span>
-          <span className={`device-pill ${proximity ? "ready" : "not-ready"}`}>
-            {proximity ? "Ready" : "Out of range"}
+          <span
+            className={`device-pill ${
+              bleProof?.verified
+                ? "ready"
+                : bleProof && !bleProof.supported
+                  ? "pending"
+                  : proximity
+                    ? "ready"
+                    : "not-ready"
+            }`}
+          >
+            {bleBusy
+              ? "Scanning…"
+              : bleProof?.verified
+                ? typeof bleProof.rssi === "number"
+                  ? `${bleProof.rssi} dBm`
+                  : "Verified"
+                : bleProof && !bleProof.supported
+                  ? "Fallback"
+                  : proximity
+                    ? "Ready"
+                    : "Scan BLE"}
           </span>
         </button>
         <button
@@ -1463,6 +1689,54 @@ function Scanner({
           </span>
         </button>
       </section>
+
+      {bleRequired && !bleProof?.verified && !bleStrict && ((!demoMode && bleSupported === false) || bleUnsupportedReason) && !proximity && (
+        <section className="ble-fallback-card" aria-label="Web Bluetooth fallback">
+          <p>
+            <strong>Web Bluetooth unavailable on this browser</strong>
+            <span>
+              {bleUnsupportedReason || "Web Bluetooth is not supported in this browser (such as iOS Safari)."}
+            </span>
+          </p>
+          <button
+            type="button"
+            className="ble-fallback-btn"
+            onClick={handleUseBleFallback}
+            disabled={bleBusy || loading}
+          >
+            Continue without BLE (iOS fallback)
+            <ChevronRight size={14} />
+          </button>
+        </section>
+      )}
+
+      {bleRequired && bleStrict && bleSupported === false && !demoMode && (
+        <div className="camera-error" role="alert">
+          <Bluetooth size={15} />
+          <span>
+            This session requires Strict BLE verification (use Android Chrome or Desktop Chrome with Bluetooth enabled).
+          </span>
+        </div>
+      )}
+
+      <button
+        className={`ble-scan-action${bleProof?.verified ? " confirmed" : ""}`}
+        type="button"
+        onClick={() => {
+          void handleScanBleProximity()
+        }}
+        disabled={bleBusy || loading}
+      >
+        <Bluetooth size={17} />
+        {bleBusy
+          ? "Scanning BLE beacon…"
+          : bleProof?.verified
+            ? `BLE verified · ${bleProof.device_name || "Beacon"}${
+                typeof bleProof.rssi === "number" ? ` (${bleProof.rssi} dBm)` : ""
+              }`
+            : "Scan BLE Beacon"}
+        <ChevronRight size={15} />
+      </button>
 
       <button
         className={`biometric-action${biometric ? " confirmed" : ""}`}
@@ -1988,6 +2262,7 @@ export function AttendanceApp() {
                 accessToken={accessToken}
                 demoMode={demoMode}
                 biometricEnrolled={Boolean(dashboard.student.biometric_enrolled)}
+                activeSession={dashboard.active_session}
                 onPasskeyChanged={async () => {
                   await refreshDashboard(accessToken, demoMode)
                 }}

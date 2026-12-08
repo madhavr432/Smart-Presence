@@ -109,20 +109,41 @@ class BiometricRegisterVerifyRequest(BaseModel):
     device_label: Annotated[str | None, Field(default=None, max_length=100)]
 
 
+class StartSessionRequest(BaseModel):
+    """Optional BLE classroom proximity configuration when starting a session."""
+
+    ble_required: bool = False
+    ble_strict: bool = False
+    ble_beacon_name: Annotated[str | None, Field(default=None, max_length=100)] = None
+    ble_service_uuid: Annotated[str | None, Field(default=None, max_length=64)] = None
+
+
+class BleProofPayload(BaseModel):
+    """Client-reported BLE proximity verification payload."""
+
+    verified: bool = False
+    device_name: str | None = None
+    device_id: str | None = None
+    service_uuid: str | None = None
+    rssi: int | None = None
+    supported: bool = True
+
+
 class BiometricMarkRequest(BaseModel):
-    """WebAuthn assertion payload required when marking attendance."""
+    """WebAuthn assertion and optional BLE proximity payload when marking attendance."""
 
-    challenge_id: int
-    credential: dict[str, Any]
-
-
-_webauthn_tables_ready = False
+    challenge_id: int | None = None
+    credential: dict[str, Any] | None = None
+    ble_proof: BleProofPayload | None = None
 
 
-def _ensure_webauthn_tables(db: psycopg.Connection) -> None:
-    """Create WebAuthn tables once per process if they do not already exist."""
-    global _webauthn_tables_ready
-    if _webauthn_tables_ready:
+_runtime_tables_ready = False
+
+
+def _ensure_runtime_tables(db: psycopg.Connection) -> None:
+    """Create WebAuthn tables and apply idempotent BLE schema updates once per process."""
+    global _runtime_tables_ready
+    if _runtime_tables_ready:
         return
     cursor = db.cursor()
     try:
@@ -169,13 +190,101 @@ def _ensure_webauthn_tables(db: psycopg.Connection) -> None:
             ON public.student_passkeys (enrollment_no, rp_id);
             """
         )
+        cursor.execute(
+            """
+            ALTER TABLE public.attendance_session
+                ADD COLUMN IF NOT EXISTS ble_required boolean NOT NULL DEFAULT FALSE;
+            """
+        )
+        cursor.execute(
+            """
+            ALTER TABLE public.attendance_session
+                ADD COLUMN IF NOT EXISTS ble_strict boolean NOT NULL DEFAULT FALSE;
+            """
+        )
+        cursor.execute(
+            """
+            ALTER TABLE public.attendance_session
+                ADD COLUMN IF NOT EXISTS ble_beacon_name character varying(100);
+            """
+        )
+        cursor.execute(
+            """
+            ALTER TABLE public.attendance_session
+                ADD COLUMN IF NOT EXISTS ble_service_uuid character varying(64);
+            """
+        )
+        cursor.execute(
+            """
+            ALTER TABLE public.attendance
+                ADD COLUMN IF NOT EXISTS ble_verified boolean NOT NULL DEFAULT FALSE;
+            """
+        )
+        cursor.execute(
+            """
+            ALTER TABLE public.attendance
+                ADD COLUMN IF NOT EXISTS ble_device_name character varying(100);
+            """
+        )
+        cursor.execute(
+            """
+            ALTER TABLE public.attendance
+                ADD COLUMN IF NOT EXISTS ble_rssi integer;
+            """
+        )
         db.commit()
-        _webauthn_tables_ready = True
+        _runtime_tables_ready = True
     except Error:
         db.rollback()
         raise
     finally:
         cursor.close()
+
+
+def _validate_ble_proximity(
+    *,
+    ble_required: bool,
+    ble_strict: bool,
+    ble_beacon_name: str | None,
+    ble_service_uuid: str | None,
+    ble_proof: BleProofPayload | None,
+) -> tuple[bool, str | None, int | None]:
+    """Validate BLE proximity proof against session settings and return (verified, device_name, rssi)."""
+    verified = bool(ble_proof is not None and ble_proof.verified)
+    if ble_required:
+        if ble_strict and not verified:
+            raise HTTPException(
+                status_code=403,
+                detail="BLE classroom proximity verification is required for this session.",
+            )
+        expected_beacon = (ble_beacon_name or "").strip().lower()
+        if verified and expected_beacon:
+            actual_device = (
+                (ble_proof.device_name or "").strip().lower()
+                if ble_proof is not None
+                else ""
+            )
+            if not actual_device or expected_beacon not in actual_device:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Detected Bluetooth device does not match this classroom's BLE beacon.",
+                )
+        expected_uuid = (ble_service_uuid or "").strip().lower()
+        if verified and expected_uuid:
+            actual_uuid = (
+                (ble_proof.service_uuid or "").strip().lower()
+                if ble_proof is not None
+                else ""
+            )
+            if actual_uuid != expected_uuid:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Detected Bluetooth device does not match this classroom's BLE service.",
+                )
+    if not verified or ble_proof is None:
+        return False, None, None
+    device_name = (ble_proof.device_name or "").strip()[:100] or None
+    return True, device_name, ble_proof.rssi
 
 
 def _resolve_webauthn_context(request: Request) -> tuple[str, str]:
@@ -351,6 +460,10 @@ def _build_session_dict(row: tuple[Any, ...]) -> dict[str, Any]:
         "present": int(row[13]),
         "absent": int(row[14]),
         "total_eligible": int(row[15]),
+        "ble_required": bool(row[16]) if len(row) > 16 else False,
+        "ble_strict": bool(row[17]) if len(row) > 17 else False,
+        "ble_beacon_name": row[18] if len(row) > 18 else None,
+        "ble_service_uuid": row[19] if len(row) > 19 else None,
     }
 
 
@@ -575,6 +688,352 @@ def get_faculty_assignments(
         cursor.close()
 
 
+@app.get("/faculty/classes/{class_id}/students")
+def get_faculty_class_students(
+    class_id: int,
+    assignment_id: int | None = None,
+    payload: dict[str, Any] = Depends(require_faculty),
+    db: psycopg.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    """List students in an assigned class with biometric status and faculty-scoped attendance stats."""
+    _ensure_runtime_tables(db)
+    faculty_id = payload["faculty_id"]
+    cursor = db.cursor()
+    try:
+        cursor.execute(
+            """
+            SELECT class_id, branch, section
+            FROM classes
+            WHERE class_id = %s;
+            """,
+            (class_id,),
+        )
+        class_row = cursor.fetchone()
+        if class_row is None:
+            raise HTTPException(status_code=404, detail="Class not found")
+
+        lab_batch_filter: str | None = None
+        if assignment_id is not None:
+            cursor.execute(
+                """
+                SELECT lab_batch
+                FROM teaching_assignment
+                WHERE assignment_id = %s
+                  AND class_id = %s
+                  AND faculty_id = %s;
+                """,
+                (assignment_id, class_id, faculty_id),
+            )
+            assignment_row = cursor.fetchone()
+            if assignment_row is None:
+                raise HTTPException(
+                    status_code=403, detail="not allowed to perform this action"
+                )
+            lab_batch_filter = assignment_row[0]
+        else:
+            cursor.execute(
+                """
+                SELECT 1
+                FROM teaching_assignment
+                WHERE class_id = %s
+                  AND faculty_id = %s
+                LIMIT 1;
+                """,
+                (class_id, faculty_id),
+            )
+            if cursor.fetchone() is None:
+                raise HTTPException(
+                    status_code=403, detail="not allowed to perform this action"
+                )
+
+        cursor.execute(
+            """
+            SELECT
+                st.enrollment_no,
+                st.student_name,
+                st.roll_no,
+                st.class_id,
+                st.lab_batch,
+                COALESCE(pk.has_passkey, FALSE) AS biometric_enrolled,
+                pk.device_label,
+                COALESCE(att.attended, 0) AS attended,
+                COALESCE(att.missed, 0) AS missed
+            FROM students st
+            LEFT JOIN LATERAL (
+                SELECT sp.device_label, TRUE AS has_passkey
+                FROM student_passkeys sp
+                WHERE sp.enrollment_no = st.enrollment_no
+                ORDER BY sp.created_at DESC, sp.passkey_id DESC
+                LIMIT 1
+            ) pk ON TRUE
+            LEFT JOIN (
+                SELECT
+                    a.enrollment_no,
+                    COUNT(*) FILTER (WHERE a.status = 'PRESENT') AS attended,
+                    COUNT(*) FILTER (WHERE a.status = 'ABSENT') AS missed
+                FROM attendance a
+                JOIN attendance_session s ON s.session_id = a.session_id
+                JOIN teaching_assignment ta ON ta.assignment_id = s.assignment_id
+                WHERE ta.faculty_id = %s
+                  AND ta.class_id = %s
+                GROUP BY a.enrollment_no
+            ) att ON att.enrollment_no = st.enrollment_no
+            WHERE st.class_id = %s
+              AND (%s::varchar IS NULL OR st.lab_batch = %s)
+            ORDER BY st.roll_no ASC;
+            """,
+            (faculty_id, class_id, class_id, lab_batch_filter, lab_batch_filter),
+        )
+        rows = cursor.fetchall()
+        students = []
+        for row in rows:
+            attended = int(row[7])
+            missed = int(row[8])
+            total = attended + missed
+            students.append(
+                {
+                    "enrollment_no": row[0],
+                    "student_name": row[1],
+                    "roll_no": int(row[2]),
+                    "class_id": int(row[3]),
+                    "lab_batch": row[4],
+                    "biometric_enrolled": bool(row[5]),
+                    "device_label": row[6],
+                    "attended": attended,
+                    "missed": missed,
+                    "total": total,
+                    "attendance_pct": round((attended / total) * 100)
+                    if total > 0
+                    else 0,
+                }
+            )
+
+        return {
+            "class_info": {
+                "class_id": int(class_row[0]),
+                "branch": class_row[1],
+                "section": class_row[2],
+            },
+            "students": students,
+        }
+    finally:
+        cursor.close()
+
+
+@app.get("/faculty/students/{enrollment_no}/attendance")
+def get_faculty_student_attendance(
+    enrollment_no: str,
+    payload: dict[str, Any] = Depends(require_faculty),
+    db: psycopg.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    """Return day-wise and subject-wise attendance detail for a student in the faculty's classes."""
+    _ensure_runtime_tables(db)
+    clean_enrollment = enrollment_no.strip()
+    if not clean_enrollment:
+        raise HTTPException(status_code=404, detail="Student not found")
+
+    faculty_id = payload["faculty_id"]
+    cursor = db.cursor()
+    try:
+        cursor.execute(
+            """
+            SELECT
+                st.enrollment_no,
+                st.student_name,
+                st.roll_no,
+                st.class_id,
+                c.branch,
+                c.section,
+                st.lab_batch
+            FROM students st
+            JOIN classes c ON c.class_id = st.class_id
+            WHERE LOWER(st.enrollment_no) = LOWER(%s);
+            """,
+            (clean_enrollment,),
+        )
+        student_row = cursor.fetchone()
+        if student_row is None:
+            raise HTTPException(status_code=404, detail="Student not found")
+
+        canonical_enrollment = student_row[0]
+        student_class_id = int(student_row[3])
+        student_lab_batch = student_row[6]
+
+        cursor.execute(
+            """
+            SELECT 1
+            FROM teaching_assignment ta
+            JOIN students st
+              ON st.class_id = ta.class_id
+             AND (ta.lab_batch IS NULL OR st.lab_batch = ta.lab_batch)
+            WHERE ta.faculty_id = %s
+              AND st.enrollment_no = %s
+            LIMIT 1;
+            """,
+            (faculty_id, canonical_enrollment),
+        )
+        if cursor.fetchone() is None:
+            raise HTTPException(
+                status_code=403, detail="not allowed to perform this action"
+            )
+
+        cursor.execute(
+            """
+            SELECT passkey_id, device_label, rp_id, created_at
+            FROM student_passkeys
+            WHERE enrollment_no = %s
+            ORDER BY created_at DESC, passkey_id DESC;
+            """,
+            (canonical_enrollment,),
+        )
+        passkeys = [
+            {
+                "passkey_id": int(pk_row[0]),
+                "device_label": pk_row[1],
+                "rp_id": pk_row[2],
+                "created_at": pk_row[3].isoformat() if pk_row[3] is not None else None,
+            }
+            for pk_row in cursor.fetchall()
+        ]
+
+        cursor.execute(
+            """
+            SELECT
+                sub.subject_id,
+                sub.subject_name,
+                COUNT(a.attendance_id) FILTER (WHERE a.status = 'PRESENT') AS attended,
+                COUNT(a.attendance_id) FILTER (WHERE a.status = 'ABSENT') AS missed
+            FROM teaching_assignment ta
+            JOIN subjects sub ON sub.subject_id = ta.subject_id
+            LEFT JOIN attendance_session s ON s.assignment_id = ta.assignment_id
+            LEFT JOIN attendance a
+                ON a.session_id = s.session_id
+               AND a.enrollment_no = %s
+            WHERE ta.faculty_id = %s
+              AND ta.class_id = %s
+              AND (ta.lab_batch IS NULL OR %s::varchar = ta.lab_batch)
+            GROUP BY sub.subject_id, sub.subject_name
+            ORDER BY sub.subject_id ASC;
+            """,
+            (
+                canonical_enrollment,
+                faculty_id,
+                student_class_id,
+                student_lab_batch,
+            ),
+        )
+        subject_breakdown = []
+        total_attended = 0
+        total_missed = 0
+        for row in cursor.fetchall():
+            attended = int(row[2])
+            missed = int(row[3])
+            total = attended + missed
+            total_attended += attended
+            total_missed += missed
+            subject_breakdown.append(
+                {
+                    "subject_id": row[0],
+                    "subject_name": row[1],
+                    "attended": attended,
+                    "missed": missed,
+                    "total": total,
+                    "percentage": round((attended / total) * 100)
+                    if total > 0
+                    else 0,
+                }
+            )
+
+        total_records = total_attended + total_missed
+        summary = {
+            "attended": total_attended,
+            "missed": total_missed,
+            "total": total_records,
+            "percentage": round((total_attended / total_records) * 100)
+            if total_records > 0
+            else 0,
+        }
+
+        cursor.execute(
+            """
+            SELECT
+                a.attendance_id,
+                s.session_id,
+                s.session_token,
+                s.assignment_id,
+                ta.subject_id,
+                sub.subject_name,
+                ta.room_no,
+                ta.lab_batch,
+                s.session_date,
+                s.started_at,
+                s.closed_at,
+                s.status AS session_status,
+                COALESCE(a.status, 'PENDING') AS status,
+                a.marked_at,
+                COALESCE(a.ble_verified, FALSE) AS ble_verified,
+                a.ble_device_name
+            FROM attendance_session s
+            JOIN teaching_assignment ta ON ta.assignment_id = s.assignment_id
+            JOIN subjects sub ON sub.subject_id = ta.subject_id
+            LEFT JOIN attendance a
+                ON a.session_id = s.session_id
+               AND a.enrollment_no = %s
+            WHERE ta.faculty_id = %s
+              AND ta.class_id = %s
+              AND (ta.lab_batch IS NULL OR %s::varchar = ta.lab_batch)
+            ORDER BY s.session_date DESC, s.started_at DESC, s.session_id DESC
+            LIMIT 200;
+            """,
+            (
+                canonical_enrollment,
+                faculty_id,
+                student_class_id,
+                student_lab_batch,
+            ),
+        )
+        day_wise = [
+            {
+                "attendance_id": int(row[0]) if row[0] is not None else None,
+                "session_id": int(row[1]),
+                "session_token": row[2],
+                "assignment_id": int(row[3]),
+                "subject_id": row[4],
+                "subject_name": row[5],
+                "room_no": row[6],
+                "lab_batch": row[7],
+                "session_date": str(row[8]),
+                "started_at": _format_hhmm(row[9]),
+                "closed_at": _format_hhmm(row[10]),
+                "session_status": row[11],
+                "status": row[12],
+                "marked_at": _format_ampm(row[13]),
+                "ble_verified": bool(row[14]),
+                "ble_device_name": row[15],
+            }
+            for row in cursor.fetchall()
+        ]
+
+        return {
+            "student": {
+                "enrollment_no": canonical_enrollment,
+                "student_name": student_row[1],
+                "roll_no": int(student_row[2]),
+                "class_id": student_class_id,
+                "branch": student_row[4],
+                "section": student_row[5],
+                "lab_batch": student_lab_batch,
+                "biometric_enrolled": len(passkeys) > 0,
+                "passkeys": passkeys,
+            },
+            "summary": summary,
+            "subject_breakdown": subject_breakdown,
+            "day_wise": day_wise,
+        }
+    finally:
+        cursor.close()
+
+
 def _build_qr_image(token: str) -> Any:
     qr = qrcode.QRCode()
     qr.add_data(token)
@@ -585,9 +1044,24 @@ def _build_qr_image(token: str) -> Any:
 @app.post("/attendance/session/start")
 def start_session(
     assignment_id: int,
+    body: StartSessionRequest | None = None,
     payload: dict[str, Any] = Depends(jwt_auth),
     db: psycopg.Connection = Depends(get_db),
 ) -> dict[str, Any]:
+    _ensure_runtime_tables(db)
+    ble_required = bool(body.ble_required) if body is not None else False
+    ble_strict = bool(body.ble_strict) if body is not None else False
+    ble_beacon_name = (
+        ((body.ble_beacon_name or "").strip()[:100] or None)
+        if body is not None
+        else None
+    )
+    ble_service_uuid = (
+        ((body.ble_service_uuid or "").strip()[:64] or None)
+        if body is not None
+        else None
+    )
+
     cursor = db.cursor()
     try:
         cursor.execute(
@@ -630,11 +1104,31 @@ def start_session(
         cursor.execute(
             """
             INSERT INTO attendance_session
-                (assignment_id, session_token, session_date, started_at, status)
-            VALUES (%s, %s, %s, %s, %s)
+                (
+                    assignment_id,
+                    session_token,
+                    session_date,
+                    started_at,
+                    status,
+                    ble_required,
+                    ble_strict,
+                    ble_beacon_name,
+                    ble_service_uuid
+                )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
             RETURNING session_id;
             """,
-            (assignment_id, token, session_date, started_at, status),
+            (
+                assignment_id,
+                token,
+                session_date,
+                started_at,
+                status,
+                ble_required,
+                ble_strict,
+                ble_beacon_name,
+                ble_service_uuid,
+            ),
         )
         inserted = cursor.fetchone()
         db.commit()
@@ -651,6 +1145,10 @@ def start_session(
             "session_date": str(session_date),
             "started_at": started_at.strftime("%H:%M:%S"),
             "status": status,
+            "ble_required": ble_required,
+            "ble_strict": ble_strict,
+            "ble_beacon_name": ble_beacon_name,
+            "ble_service_uuid": ble_service_uuid,
         }
     except Error:
         db.rollback()
@@ -780,6 +1278,7 @@ def list_attendance_sessions(
     payload: dict[str, Any] = Depends(require_faculty),
     db: psycopg.Connection = Depends(get_db),
 ) -> dict[str, list[dict[str, Any]]]:
+    _ensure_runtime_tables(db)
     status_filter = status.strip().upper() if status and status.strip() else None
     cursor = db.cursor()
     try:
@@ -806,7 +1305,11 @@ def list_attendance_sessions(
                     FROM students st
                     WHERE st.class_id = ta.class_id
                       AND (ta.lab_batch IS NULL OR st.lab_batch = ta.lab_batch)
-                ) AS total_eligible
+                ) AS total_eligible,
+                s.ble_required,
+                s.ble_strict,
+                s.ble_beacon_name,
+                s.ble_service_uuid
             FROM attendance_session s
             JOIN teaching_assignment ta ON ta.assignment_id = s.assignment_id
             JOIN subjects sub ON sub.subject_id = ta.subject_id
@@ -838,6 +1341,7 @@ def get_session_roster(
     payload: dict[str, Any] = Depends(require_faculty),
     db: psycopg.Connection = Depends(get_db),
 ) -> dict[str, Any]:
+    _ensure_runtime_tables(db)
     cursor = db.cursor()
     try:
         cursor.execute(
@@ -864,6 +1368,10 @@ def get_session_roster(
                     WHERE st.class_id = ta.class_id
                       AND (ta.lab_batch IS NULL OR st.lab_batch = ta.lab_batch)
                 ) AS total_eligible,
+                s.ble_required,
+                s.ble_strict,
+                s.ble_beacon_name,
+                s.ble_service_uuid,
                 ta.faculty_id,
                 ta.class_id
             FROM attendance_session s
@@ -886,8 +1394,8 @@ def get_session_roster(
         if session_row is None:
             raise HTTPException(status_code=404, detail="Session not found")
 
-        faculty_id = session_row[16]
-        class_id = session_row[17]
+        faculty_id = session_row[20]
+        class_id = session_row[21]
         lab_batch = session_row[11]
         session_id = int(session_row[0])
 
@@ -905,7 +1413,10 @@ def get_session_roster(
                 st.class_id,
                 st.lab_batch,
                 COALESCE(a.status, 'PENDING') AS status,
-                a.marked_at
+                a.marked_at,
+                COALESCE(a.ble_verified, FALSE) AS ble_verified,
+                a.ble_device_name,
+                a.ble_rssi
             FROM students st
             LEFT JOIN attendance a
                 ON a.session_id = %s
@@ -926,11 +1437,14 @@ def get_session_roster(
                 "lab_batch": row[4],
                 "status": row[5],
                 "marked_at": _format_hhmm(row[6]),
+                "ble_verified": bool(row[7]),
+                "ble_device_name": row[8],
+                "ble_rssi": int(row[9]) if row[9] is not None else None,
             }
             for row in student_rows
         ]
         return {
-            "session": _build_session_dict(session_row[:16]),
+            "session": _build_session_dict(session_row[:20]),
             "students": students,
         }
     finally:
@@ -1025,7 +1539,7 @@ def biometric_register_options(
     db: psycopg.Connection = Depends(get_db),
 ) -> dict[str, Any]:
     """Generate WebAuthn registration options and store a 5-minute challenge."""
-    _ensure_webauthn_tables(db)
+    _ensure_runtime_tables(db)
     origin, rp_id = _resolve_webauthn_context(request)
     enrollment_no = payload["enrollment_no"]
     cursor = db.cursor()
@@ -1105,7 +1619,7 @@ def biometric_register_verify(
     db: psycopg.Connection = Depends(get_db),
 ) -> dict[str, Any]:
     """Verify a WebAuthn registration attestation and persist the student's passkey."""
-    _ensure_webauthn_tables(db)
+    _ensure_runtime_tables(db)
     origin, rp_id = _resolve_webauthn_context(request)
     enrollment_no = payload["enrollment_no"]
     clean_label = body.device_label.strip() if body.device_label else None
@@ -1236,7 +1750,7 @@ def faculty_reset_student_biometric(
     db: psycopg.Connection = Depends(get_db),
 ) -> dict[str, Any]:
     """Allow assigned faculty to reset a student's bound biometric passkey and challenges."""
-    _ensure_webauthn_tables(db)
+    _ensure_runtime_tables(db)
     clean_enrollment = enrollment_no.strip()
     if not clean_enrollment:
         raise HTTPException(status_code=404, detail="Student not found")
@@ -1309,7 +1823,7 @@ def biometric_assert_options(
     db: psycopg.Connection = Depends(get_db),
 ) -> dict[str, Any]:
     """Generate WebAuthn assertion options for attendance verification."""
-    _ensure_webauthn_tables(db)
+    _ensure_runtime_tables(db)
     origin, rp_id = _resolve_webauthn_context(request)
     enrollment_no = payload["enrollment_no"]
     cursor = db.cursor()
@@ -1376,12 +1890,11 @@ def attendance_mark(
     body: BiometricMarkRequest | None = None,
     payload: dict[str, Any] = Depends(require_student),
     db: psycopg.Connection = Depends(get_db),
-) -> dict[str, str]:
+) -> dict[str, Any]:
+    _ensure_runtime_tables(db)
     require_biometric = (
         os.getenv("REQUIRE_BIOMETRIC_ATTENDANCE", "true").strip().lower() != "false"
     )
-    if require_biometric:
-        _ensure_webauthn_tables(db)
 
     enrollment_no = payload["enrollment_no"]
     cursor = db.cursor()
@@ -1394,7 +1907,11 @@ def attendance_mark(
                 ta.class_id,
                 ta.lab_batch,
                 sub.subject_id,
-                sub.subject_name
+                sub.subject_name,
+                s.ble_required,
+                s.ble_strict,
+                s.ble_beacon_name,
+                s.ble_service_uuid
             FROM attendance_session s
             JOIN teaching_assignment ta ON ta.assignment_id = s.assignment_id
             JOIN subjects sub ON sub.subject_id = ta.subject_id
@@ -1409,9 +1926,18 @@ def attendance_mark(
                 status_code=404, detail="Invalid or expired session token"
             )
 
-        session_id, status, req_class_id, req_lab_batch, subject_id, subject_name = (
-            session_row
-        )
+        (
+            session_id,
+            status,
+            req_class_id,
+            req_lab_batch,
+            subject_id,
+            subject_name,
+            ble_required,
+            ble_strict,
+            ble_beacon_name,
+            ble_service_uuid,
+        ) = session_row
         if status == "CLOSED":
             raise HTTPException(status_code=403, detail="Session is CLOSED")
         if status != "OPEN":
@@ -1437,8 +1963,20 @@ def attendance_mark(
                 detail="Class / Lab Batch mismatch — you are not eligible for this session",
             )
 
+        ble_verified, ble_device_name, ble_rssi = _validate_ble_proximity(
+            ble_required=bool(ble_required),
+            ble_strict=bool(ble_strict),
+            ble_beacon_name=ble_beacon_name,
+            ble_service_uuid=ble_service_uuid,
+            ble_proof=body.ble_proof if body is not None else None,
+        )
+
         if require_biometric:
-            if body is None:
+            if (
+                body is None
+                or body.challenge_id is None
+                or not isinstance(body.credential, dict)
+            ):
                 raise HTTPException(
                     status_code=403,
                     detail="Biometric fingerprint verification is required before marking attendance.",
@@ -1507,10 +2045,26 @@ def attendance_mark(
         marked_time = _now_in_app_tz().time()
         cursor.execute(
             """
-            INSERT INTO attendance (session_id, enrollment_no, status, marked_at)
-            VALUES (%s, %s, %s, %s);
+            INSERT INTO attendance (
+                session_id,
+                enrollment_no,
+                status,
+                marked_at,
+                ble_verified,
+                ble_device_name,
+                ble_rssi
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s);
             """,
-            (session_id, enrollment_no, "PRESENT", marked_time),
+            (
+                session_id,
+                enrollment_no,
+                "PRESENT",
+                marked_time,
+                ble_verified,
+                ble_device_name,
+                ble_rssi,
+            ),
         )
         db.commit()
 
@@ -1518,6 +2072,7 @@ def attendance_mark(
             "message": "Attendance marked",
             "subject": f"{subject_id} · {subject_name}",
             "marked_at": marked_time.strftime("%I:%M %p"),
+            "ble_verified": ble_verified,
         }
     except UniqueViolation:
         db.rollback()
@@ -1579,7 +2134,7 @@ def get_student_dashboard(
     payload: dict[str, Any] = Depends(require_student),
     db: psycopg.Connection = Depends(get_db),
 ) -> dict[str, Any]:
-    _ensure_webauthn_tables(db)
+    _ensure_runtime_tables(db)
     enrollment_no = payload["enrollment_no"]
     rp_id: str | None = None
     try:
@@ -1671,7 +2226,11 @@ def get_student_dashboard(
                 ta.lab_batch,
                 s.session_date,
                 s.started_at,
-                a.status
+                a.status,
+                s.ble_required,
+                s.ble_strict,
+                s.ble_beacon_name,
+                s.ble_service_uuid
             FROM attendance_session s
             JOIN teaching_assignment ta ON ta.assignment_id = s.assignment_id
             JOIN subjects sub ON sub.subject_id = ta.subject_id
@@ -1702,6 +2261,10 @@ def get_student_dashboard(
                 "started_at": _format_hhmm(row[11]),
                 "already_marked": row[12] is not None,
                 "marked_status": row[12],
+                "ble_required": bool(row[13]),
+                "ble_strict": bool(row[14]),
+                "ble_beacon_name": row[15],
+                "ble_service_uuid": row[16],
             }
             for row in cursor.fetchall()
         ]

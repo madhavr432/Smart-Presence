@@ -9,6 +9,7 @@ import {
   ArrowRight,
   BarChart3,
   Bell,
+  Bluetooth,
   BookOpen,
   CalendarDays,
   Check,
@@ -32,6 +33,7 @@ import {
   Plus,
   QrCode,
   Radio,
+  RefreshCw,
   RotateCcw,
   Search,
   Settings2,
@@ -46,18 +48,25 @@ import type {
   Assignment,
   AttendanceSession,
   AttendanceStatus,
+  BleSessionConfig,
+  ClassStudentSummary,
+  FacultyClassRoster,
   FacultyProfile,
+  FacultyStudentAttendanceDetail,
   ResetPasskeyResult,
   SessionRecord,
   SessionStatus,
   Student,
+  StudentDayWiseRecord,
 } from "@/lib/api"
 import {
   ApiError,
   assignments as fallbackAssignments,
   closeSession,
   fetchAssignments,
+  fetchClassStudents,
   fetchFacultyProfile,
+  fetchFacultyStudentAttendance,
   fetchSessionQr,
   fetchSessionRoster,
   fetchSessions,
@@ -75,6 +84,14 @@ import {
 
 type View = "Overview" | "My Classes & Schedule" | "Live Session" | "Attendance History & Reports"
 type RosterFilter = "All" | AttendanceStatus
+type BleMode = "off" | "optional" | "strict"
+
+type ClassDirectoryTarget = {
+  key: string
+  label: string
+  classId: number
+  assignmentId: number | null
+}
 
 type StoredAuth = {
   accessToken: string
@@ -84,6 +101,7 @@ type StoredAuth = {
 
 const AUTH_STORAGE_KEY = "smart_presence_faculty_auth"
 const HISTORY_PAGE_SIZE = 10
+const DEFAULT_LAPTOP_BLE_UUID = "9f3a0001-7b4c-4d2e-9a10-5c8e00101001"
 
 const navItems: { label: View; icon: typeof LayoutDashboard }[] = [
   { label: "Overview", icon: LayoutDashboard },
@@ -199,6 +217,11 @@ function formatPasskeyResetError(err: unknown, enrollmentNo: string): string {
   return err instanceof Error ? err.message : "Could not reset student device passkey."
 }
 
+function defaultBeaconName(roomNo?: string | null) {
+  const cleaned = (roomNo ?? "").replace(/\s+/g, "")
+  return cleaned ? `SmartPresence-${cleaned}` : "SmartPresence-Room101"
+}
+
 function StatusPill({ status }: { status: AttendanceStatus | SessionStatus }) {
   const variant =
     status === "PRESENT" || status === "OPEN"
@@ -215,7 +238,98 @@ function StatusPill({ status }: { status: AttendanceStatus | SessionStatus }) {
   )
 }
 
-function AssignmentCard({ item, onStart }: { item: Assignment; onStart: (item: Assignment) => void }) {
+function BleVerifiedPill({ deviceName, rssi }: { deviceName?: string | null; rssi?: number | null }) {
+  const title = deviceName
+    ? `Verified via ${deviceName}${rssi !== null && rssi !== undefined ? ` (${rssi} dBm)` : ""}`
+    : "Verified via BLE classroom beacon"
+  return (
+    <span className="ble-verified-pill" title={title}>
+      <Bluetooth size={10} />
+      BLE Verified
+    </span>
+  )
+}
+
+function BleBeaconConfigBar({
+  bleMode,
+  onChangeMode,
+  beaconName,
+  onChangeBeaconName,
+  defaultRoomLabel,
+  compact = false,
+}: {
+  bleMode: BleMode
+  onChangeMode: (mode: BleMode) => void
+  beaconName: string
+  onChangeBeaconName: (value: string) => void
+  defaultRoomLabel: string
+  compact?: boolean
+}) {
+  return (
+    <div className={`ble-config-bar ${compact ? "is-compact" : ""}`} role="region" aria-label="BLE Classroom Beacon configuration">
+      <div className="ble-config-head">
+        <div className="ble-config-title">
+          <span className="ble-config-icon">
+            <Bluetooth size={15} />
+          </span>
+          <div>
+            <strong>BLE Classroom Beacon</strong>
+            <span>Proximity check before starting an attendance session</span>
+          </div>
+        </div>
+        <div className="ble-mode-toggle" role="group" aria-label="BLE Proximity Check mode">
+          {(
+            [
+              { id: "off", label: "Off" },
+              { id: "optional", label: "Optional (iOS fallback)" },
+              { id: "strict", label: "Strict (Require Web Bluetooth)" },
+            ] as { id: BleMode; label: string }[]
+          ).map((option) => (
+            <button
+              key={option.id}
+              type="button"
+              className={`ble-mode-pill ${bleMode === option.id ? "is-active" : ""}`}
+              aria-pressed={bleMode === option.id}
+              onClick={() => onChangeMode(option.id)}
+            >
+              {option.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {bleMode !== "off" && (
+        <div className="ble-config-fields">
+          <label className="ble-beacon-input-wrap">
+            <span>Beacon Name (optional)</span>
+            <input
+              type="text"
+              value={beaconName}
+              onChange={(event) => onChangeBeaconName(event.target.value)}
+              placeholder={`Leave blank for laptop BLE (${defaultRoomLabel})`}
+              aria-label="BLE Beacon Name"
+            />
+          </label>
+          <span className="ble-mode-hint">
+            {bleMode === "strict"
+              ? "Run .\\start_ble_beacon.ps1 on this laptop. Students must verify your laptop BLE signal via Chrome."
+              : "Run .\\start_ble_beacon.ps1 on this laptop (Android Chrome scans laptop BLE; iOS uses fallback)."}
+          </span>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function AssignmentCard({
+  item,
+  onStart,
+  onViewStudents,
+}: {
+  item: Assignment
+  onStart: (item: Assignment) => void
+  onViewStudents: (item: Assignment) => void
+}) {
   return (
     <article className="assignment-card">
       <div className="assignment-card-top">
@@ -255,11 +369,17 @@ function AssignmentCard({ item, onStart }: { item: Assignment; onStart: (item: A
           {item.enrolled} students
         </span>
       </div>
-      <button className="button-primary card-action" onClick={() => onStart(item)}>
-        <Radio size={16} />
-        Start Attendance Session
-        <ArrowRight size={15} />
-      </button>
+      <div className="assignment-card-actions">
+        <button type="button" className="button-secondary card-secondary-action" onClick={() => onViewStudents(item)}>
+          <Users size={15} />
+          View Students
+        </button>
+        <button type="button" className="button-primary card-action" onClick={() => onStart(item)}>
+          <Radio size={16} />
+          Start Attendance Session
+          <ArrowRight size={15} />
+        </button>
+      </div>
     </article>
   )
 }
@@ -334,7 +454,12 @@ function AttendanceTable({
                 </td>
                 <td className="muted-cell">{formatShortTime(student.marked_at)}</td>
                 <td>
-                  <StatusPill status={student.status} />
+                  <div className="status-cell-stack">
+                    <StatusPill status={student.status} />
+                    {student.ble_verified && (
+                      <BleVerifiedPill deviceName={student.ble_device_name} rssi={student.ble_rssi} />
+                    )}
+                  </div>
                 </td>
                 {hasActions && (
                   <td>
@@ -443,8 +568,34 @@ export function AttendanceDashboard() {
   const [manualResetPending, setManualResetPending] = useState(false)
   const [manualResetFeedback, setManualResetFeedback] = useState<ResetFeedback | null>(null)
   const [syncingSchedule, setSyncingSchedule] = useState(false)
+
+  // BLE Classroom Beacon configuration state
+  const [bleMode, setBleMode] = useState<BleMode>("off")
+  const [bleBeaconName, setBleBeaconName] = useState("")
+  const [bleBeaconEdited, setBleBeaconEdited] = useState(false)
+
+  // Class Roster & Student Explorer state
+  const [selectedClassKey, setSelectedClassKey] = useState<string>("")
+  const [classRoster, setClassRoster] = useState<FacultyClassRoster | null>(null)
+  const [classRosterLoading, setClassRosterLoading] = useState(false)
+  const [classRosterError, setClassRosterError] = useState("")
+  const [classStudentSearch, setClassStudentSearch] = useState("")
+
+  // Student Attendance & Account Drawer state
+  const [studentDrawerEnrollmentNo, setStudentDrawerEnrollmentNo] = useState<string | null>(null)
+  const [studentDetail, setStudentDetail] = useState<FacultyStudentAttendanceDetail | null>(null)
+  const [studentDetailLoading, setStudentDetailLoading] = useState(false)
+  const [studentDetailError, setStudentDetailError] = useState("")
+  const [studentHistoryFilter, setStudentHistoryFilter] = useState<RosterFilter>("All")
+  const [studentHistorySearch, setStudentHistorySearch] = useState("")
+  const [confirmDrawerDeviceReset, setConfirmDrawerDeviceReset] = useState(false)
+  const [drawerResetPending, setDrawerResetPending] = useState(false)
+  const [drawerResetFeedback, setDrawerResetFeedback] = useState<ResetFeedback | null>(null)
+  const [drawerOverridingSessionId, setDrawerOverridingSessionId] = useState<number | null>(null)
+
   const qrContainerRef = useRef<HTMLDivElement | null>(null)
   const rosterSearchRef = useRef<HTMLInputElement | null>(null)
+  const classRosterRef = useRef<HTMLElement | null>(null)
   const sessionRef = useRef<AttendanceSession | null>(null)
 
   const today = new Intl.DateTimeFormat("en-US", {
@@ -495,6 +646,24 @@ export function AttendanceDashboard() {
       setManualResetPending(false)
       setManualResetFeedback(null)
       setSyncingSchedule(false)
+      setBleMode("off")
+      setBleBeaconName("")
+      setBleBeaconEdited(false)
+      setSelectedClassKey("")
+      setClassRoster(null)
+      setClassRosterLoading(false)
+      setClassRosterError("")
+      setClassStudentSearch("")
+      setStudentDrawerEnrollmentNo(null)
+      setStudentDetail(null)
+      setStudentDetailLoading(false)
+      setStudentDetailError("")
+      setStudentHistoryFilter("All")
+      setStudentHistorySearch("")
+      setConfirmDrawerDeviceReset(false)
+      setDrawerResetPending(false)
+      setDrawerResetFeedback(null)
+      setDrawerOverridingSessionId(null)
       setTopSearch("")
       setHistorySearch("")
       setHistoryPage(1)
@@ -586,6 +755,10 @@ export function AttendanceDashboard() {
             started_at: openSession.started_at,
             closed_at: openSession.closed_at,
             status: openSession.status,
+            ble_required: openSession.ble_required,
+            ble_strict: openSession.ble_strict,
+            ble_beacon_name: openSession.ble_beacon_name,
+            ble_service_uuid: openSession.ble_service_uuid,
           }
           const matchedAssignment = nextAssignments.find((item) => item.assignment_id === openSession.assignment_id) ?? null
           const [branch = "", section = ""] = (openSession.branch_section ?? "").split(" - ")
@@ -838,6 +1011,161 @@ export function AttendanceDashboard() {
 
   const primaryAssignment = selectedAssignment ?? assignmentsList[0] ?? null
 
+  const classDirectoryOptions = useMemo<ClassDirectoryTarget[]>(() => {
+    const seenClasses = new Set<number>()
+    const options: ClassDirectoryTarget[] = []
+    for (const item of assignmentsList) {
+      if (!seenClasses.has(item.class_id)) {
+        seenClasses.add(item.class_id)
+        options.push({
+          key: `class-${item.class_id}`,
+          label: `${classLabel(item)} · All`,
+          classId: item.class_id,
+          assignmentId: null,
+        })
+      }
+    }
+    for (const item of assignmentsList) {
+      options.push({
+        key: `assign-${item.assignment_id}`,
+        label: `${item.subject_id} · ${classLabel(item)}${item.lab_batch ? ` (${item.lab_batch})` : ""}`,
+        classId: item.class_id,
+        assignmentId: item.assignment_id,
+      })
+    }
+    return options
+  }, [assignmentsList])
+
+  const activeClassTarget = useMemo<ClassDirectoryTarget | null>(() => {
+    if (classDirectoryOptions.length === 0) return null
+    return classDirectoryOptions.find((opt) => opt.key === selectedClassKey) ?? classDirectoryOptions[0]
+  }, [classDirectoryOptions, selectedClassKey])
+
+  const loadClassDirectory = useCallback(
+    async (target: ClassDirectoryTarget | null, mode: boolean) => {
+      if (!target) {
+        setClassRoster(null)
+        setClassRosterError("")
+        return
+      }
+      setClassRosterLoading(true)
+      setClassRosterError("")
+      try {
+        const roster = await fetchClassStudents(target.classId, target.assignmentId, mode)
+        setClassRoster(roster)
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          signOut("Session expired. Please sign in again.")
+          return
+        }
+        setClassRosterError(err instanceof Error ? err.message : "Could not load class student roster.")
+      } finally {
+        setClassRosterLoading(false)
+      }
+    },
+    [signOut],
+  )
+
+  useEffect(() => {
+    if (!isAuthenticated || !activeClassTarget) return
+    void loadClassDirectory(activeClassTarget, demoMode)
+  }, [activeClassTarget, demoMode, isAuthenticated, loadClassDirectory])
+
+  useEffect(() => {
+    if (!bleBeaconEdited) {
+      setBleBeaconName(defaultBeaconName(primaryAssignment?.room_no))
+    }
+  }, [bleBeaconEdited, primaryAssignment?.room_no])
+
+  const filteredClassStudents = useMemo<ClassStudentSummary[]>(() => {
+    const list = classRoster?.students ?? []
+    const q = classStudentSearch.trim().toLowerCase()
+    if (!q) return list
+    return list.filter((student) =>
+      `${student.student_name} ${student.enrollment_no} ${student.roll_no} ${student.lab_batch ?? ""}`
+        .toLowerCase()
+        .includes(q),
+    )
+  }, [classRoster, classStudentSearch])
+
+  const filteredStudentDayWise = useMemo<StudentDayWiseRecord[]>(() => {
+    const list = studentDetail?.day_wise ?? []
+    const q = studentHistorySearch.trim().toLowerCase()
+    return list.filter((row) => {
+      const matchesStatus = studentHistoryFilter === "All" || row.status === studentHistoryFilter
+      const matchesQuery =
+        !q ||
+        `${row.subject_id} ${row.subject_name} ${row.session_date} ${row.room_no} ${row.lab_batch ?? ""}`
+          .toLowerCase()
+          .includes(q)
+      return matchesStatus && matchesQuery
+    })
+  }, [studentDetail, studentHistoryFilter, studentHistorySearch])
+
+  function buildBleConfigForAssignment(_item: Assignment): BleSessionConfig {
+    if (bleMode === "off") {
+      return {
+        ble_required: false,
+        ble_strict: false,
+        ble_beacon_name: null,
+        ble_service_uuid: null,
+      }
+    }
+    const resolvedBeacon = bleBeaconEdited && bleBeaconName.trim() ? bleBeaconName.trim() : null
+    return {
+      ble_required: true,
+      ble_strict: bleMode === "strict",
+      ble_beacon_name: resolvedBeacon,
+      ble_service_uuid: DEFAULT_LAPTOP_BLE_UUID,
+    }
+  }
+
+  async function openStudentDrawer(enrollmentNo: string) {
+    const normalized = enrollmentNo.trim()
+    setStudentDrawerEnrollmentNo(normalized)
+    setStudentDetailLoading(true)
+    setStudentDetailError("")
+    setStudentHistoryFilter("All")
+    setStudentHistorySearch("")
+    setConfirmDrawerDeviceReset(false)
+    setDrawerResetFeedback(null)
+    try {
+      const detail = await fetchFacultyStudentAttendance(normalized, demoMode)
+      setStudentDetail(detail)
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        signOut("Session expired. Please sign in again.")
+        return
+      }
+      setStudentDetailError(err instanceof Error ? err.message : "Could not load student attendance profile.")
+    } finally {
+      setStudentDetailLoading(false)
+    }
+  }
+
+  async function refreshStudentDrawer(enrollmentNo: string) {
+    try {
+      const detail = await fetchFacultyStudentAttendance(enrollmentNo, demoMode)
+      setStudentDetail(detail)
+      setStudentDetailError("")
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        signOut("Session expired. Please sign in again.")
+      }
+    }
+  }
+
+  function handleViewStudentsFromCard(item: Assignment) {
+    const nextKey = `assign-${item.assignment_id}`
+    setSelectedClassKey(nextKey)
+    setClassStudentSearch("")
+    setView("My Classes & Schedule")
+    setMobileNav(false)
+    window.setTimeout(() => {
+      classRosterRef.current?.scrollIntoView({ behavior: "smooth", block: "start" })
+    }, 60)
+  }
+
   async function handleLoginSubmit(event: FormEvent) {
     event.preventDefault()
     setLoginError("")
@@ -883,6 +1211,10 @@ export function AttendanceDashboard() {
       return null
     })
     setDrawer(null)
+    setStudentDrawerEnrollmentNo(null)
+    setStudentDetail(null)
+    setSelectedClassKey("")
+    setClassRoster(null)
     setConfirmClose(false)
     setWorkspaceError("")
     setOverridingEnrollmentNo(null)
@@ -929,9 +1261,10 @@ export function AttendanceDashboard() {
       return
     }
 
+    const bleConfig = buildBleConfigForAssignment(item)
     setStartingId(item.assignment_id)
     try {
-      const result = await startSession(item.assignment_id, demoMode)
+      const result = await startSession(item.assignment_id, demoMode, bleConfig)
       const started = new Date()
       const localDate = `${started.getFullYear()}-${String(started.getMonth() + 1).padStart(2, "0")}-${String(started.getDate()).padStart(2, "0")}`
       const token = result.session_key
@@ -943,6 +1276,10 @@ export function AttendanceDashboard() {
         started_at: result.started_at ?? started.toISOString(),
         closed_at: null,
         status: result.status ?? "OPEN",
+        ble_required: result.ble_required ?? bleConfig.ble_required,
+        ble_strict: result.ble_strict ?? bleConfig.ble_strict,
+        ble_beacon_name: result.ble_beacon_name ?? bleConfig.ble_beacon_name,
+        ble_service_uuid: result.ble_service_uuid ?? bleConfig.ble_service_uuid,
       }
       setSelectedAssignment(item)
       setSession(nextSession)
@@ -954,6 +1291,8 @@ export function AttendanceDashboard() {
             ...student,
             status: index < 21 ? "PRESENT" : "PENDING",
             marked_at: index < 21 ? `09:${String(12 + (index % 42)).padStart(2, "0")}` : null,
+            ble_verified: index < 18 && bleConfig.ble_required,
+            ble_device_name: index < 18 && bleConfig.ble_required ? bleConfig.ble_beacon_name : null,
           })),
         )
       } else {
@@ -1181,6 +1520,13 @@ export function AttendanceDashboard() {
           : prev,
       )
 
+      if (activeClassTarget) {
+        void loadClassDirectory(activeClassTarget, demoMode)
+      }
+      if (studentDrawerEnrollmentNo?.toUpperCase() === student.enrollment_no.toUpperCase()) {
+        void refreshStudentDrawer(studentDrawerEnrollmentNo)
+      }
+
       setToast(`${student.student_name} marked ${resolvedStatus.toLowerCase()}`)
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
@@ -1202,6 +1548,12 @@ export function AttendanceDashboard() {
       const result = await resetStudentPasskey(student.enrollment_no, demoMode)
       const feedback = formatPasskeyResetFeedback(result)
       setRosterResetFeedback(feedback)
+      if (activeClassTarget) {
+        void loadClassDirectory(activeClassTarget, demoMode)
+      }
+      if (studentDrawerEnrollmentNo?.toUpperCase() === student.enrollment_no.toUpperCase()) {
+        void refreshStudentDrawer(studentDrawerEnrollmentNo)
+      }
       setToast(feedback.text)
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
@@ -1242,6 +1594,12 @@ export function AttendanceDashboard() {
         setManualResetEnrollmentNo("")
       }
       setManualResetFeedback(feedback)
+      if (activeClassTarget) {
+        void loadClassDirectory(activeClassTarget, demoMode)
+      }
+      if (studentDrawerEnrollmentNo?.toUpperCase() === normalized.toUpperCase()) {
+        void refreshStudentDrawer(studentDrawerEnrollmentNo)
+      }
       setToast(feedback.text)
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
@@ -1254,6 +1612,131 @@ export function AttendanceDashboard() {
     } finally {
       setManualResetPending(false)
     }
+  }
+
+  async function handleDrawerDeviceReset() {
+    if (!studentDetail || drawerResetPending) return
+    if (!confirmDrawerDeviceReset) {
+      setDrawerResetFeedback(null)
+      setConfirmDrawerDeviceReset(true)
+      return
+    }
+    setConfirmDrawerDeviceReset(false)
+    setDrawerResetPending(true)
+    setDrawerResetFeedback(null)
+    const enrollmentNo = studentDetail.student.enrollment_no
+    try {
+      const result = await resetStudentPasskey(enrollmentNo, demoMode)
+      const feedback = formatPasskeyResetFeedback(result)
+      setDrawerResetFeedback(feedback)
+      await Promise.all([
+        refreshStudentDrawer(enrollmentNo),
+        activeClassTarget ? loadClassDirectory(activeClassTarget, demoMode) : Promise.resolve(),
+      ])
+      setToast(feedback.text)
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        signOut("Session expired. Please sign in again.")
+        return
+      }
+      const errorText = formatPasskeyResetError(err, enrollmentNo)
+      setDrawerResetFeedback({ tone: "error", text: errorText })
+      setToast(errorText)
+    } finally {
+      setDrawerResetPending(false)
+    }
+  }
+
+  async function handleDrawerDayWiseOverride(row: StudentDayWiseRecord, nextStatus: AttendanceStatus) {
+    if (!studentDetail || drawerOverridingSessionId !== null) return
+    const enrollmentNo = studentDetail.student.enrollment_no
+    setDrawerOverridingSessionId(row.session_id)
+    try {
+      const result = await overrideStudentAttendance(row.session_token, enrollmentNo, nextStatus, demoMode)
+      const resolvedStatus = result.status ?? nextStatus
+      await Promise.all([
+        refreshStudentDrawer(enrollmentNo),
+        activeClassTarget ? loadClassDirectory(activeClassTarget, demoMode) : Promise.resolve(),
+      ])
+      if (!demoMode) {
+        void fetchSessions(false)
+          .then((updated) => setHistoryList(updated))
+          .catch(() => {
+            // Ignore transient refresh error
+          })
+      }
+      if (session?.session_token === row.session_token) {
+        setStudents((prev) =>
+          prev.map((item) =>
+            item.enrollment_no.toUpperCase() === enrollmentNo.toUpperCase()
+              ? { ...item, status: resolvedStatus, marked_at: result.marked_at ?? item.marked_at }
+              : item,
+          ),
+        )
+      }
+      setToast(`${studentDetail.student.student_name} marked ${resolvedStatus.toLowerCase()} for ${formatDate(row.session_date)}`)
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        signOut("Session expired. Please sign in again.")
+        return
+      }
+      setToast(err instanceof Error ? err.message : "Could not update student attendance.")
+    } finally {
+      setDrawerOverridingSessionId(null)
+    }
+  }
+
+  function exportStudentCsv(detail: FacultyStudentAttendanceDetail) {
+    const { student, summary, subject_breakdown, day_wise } = detail
+    const rows: string[][] = [
+      ["Student Attendance Report", ""],
+      ["Student Name", student.student_name],
+      ["Enrollment No.", student.enrollment_no],
+      ["Roll No.", String(student.roll_no)],
+      ["Class", `${student.branch} - ${student.section}`],
+      ["Lab Batch", student.lab_batch ?? "Full Class"],
+      ["Device Passkey", student.biometric_enrolled ? "Bound" : "Not enrolled"],
+      ["Attended", String(summary.attended)],
+      ["Missed", String(summary.missed)],
+      ["Total Sessions", String(summary.total)],
+      ["Overall Attendance %", `${summary.percentage}%`],
+      [],
+      ["Subject Breakdown", "Attended", "Missed", "Total", "Attendance %"],
+      ...subject_breakdown.map((sub) => [
+        `${sub.subject_id} · ${sub.subject_name}`,
+        String(sub.attended),
+        String(sub.missed),
+        String(sub.total),
+        `${sub.percentage}%`,
+      ]),
+      [],
+      ["Date", "Subject Code", "Subject Name", "Room", "Lab Batch", "Session Time", "BLE Verified", "BLE Device", "Status", "Marked At"],
+      ...day_wise.map((row) => [
+        row.session_date,
+        row.subject_id,
+        row.subject_name,
+        row.room_no,
+        row.lab_batch ?? "Full class",
+        `${formatShortTime(row.started_at)} - ${formatShortTime(row.closed_at)}`,
+        row.ble_verified ? "Yes" : "No",
+        row.ble_device_name ?? "",
+        row.status,
+        formatShortTime(row.marked_at),
+      ]),
+    ]
+    const csv = rows
+      .map((row) => row.map((cell) => `"${cell.replaceAll('"', '""')}"`).join(","))
+      .join("\n")
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8" })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement("a")
+    link.href = url
+    link.download = `student-${student.enrollment_no}-attendance.csv`
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    setToast(`Exported attendance CSV for ${student.enrollment_no}`)
   }
 
   async function handleSyncSchedule() {
@@ -1663,6 +2146,19 @@ export function AttendanceDashboard() {
                       <Clock3 size={15} />
                       {primaryAssignment.class_day} · {primaryAssignment.start_time} – {primaryAssignment.end_time}
                     </div>
+                    {session?.status !== "OPEN" && (
+                      <BleBeaconConfigBar
+                        bleMode={bleMode}
+                        onChangeMode={setBleMode}
+                        beaconName={bleBeaconName}
+                        onChangeBeaconName={(val) => {
+                          setBleBeaconEdited(true)
+                          setBleBeaconName(val)
+                        }}
+                        defaultRoomLabel={defaultBeaconName(primaryAssignment.room_no)}
+                        compact
+                      />
+                    )}
                     <button
                       className="button-primary hero-action"
                       disabled={startingId !== null}
@@ -1843,7 +2339,12 @@ export function AttendanceDashboard() {
                 </div>
                 <div className="assignment-grid">
                   {filteredAssignments.slice(0, 2).map((item) => (
-                    <AssignmentCard key={item.assignment_id} item={item} onStart={beginSession} />
+                    <AssignmentCard
+                      key={item.assignment_id}
+                      item={item}
+                      onStart={beginSession}
+                      onViewStudents={handleViewStudentsFromCard}
+                    />
                   ))}
                   {filteredAssignments.length === 0 && <p className="empty-inline">No assignments match your search.</p>}
                 </div>
@@ -1928,11 +2429,201 @@ export function AttendanceDashboard() {
                     {syncingSchedule ? "Syncing..." : "Sync schedule"} <ArrowRight size={15} />
                   </button>
                 </div>
+
+                <BleBeaconConfigBar
+                  bleMode={bleMode}
+                  onChangeMode={setBleMode}
+                  beaconName={bleBeaconName}
+                  onChangeBeaconName={(val) => {
+                    setBleBeaconEdited(true)
+                    setBleBeaconName(val)
+                  }}
+                  defaultRoomLabel={defaultBeaconName(primaryAssignment?.room_no)}
+                />
+
                 <div className="assignment-grid all-assignments">
                   {filteredAssignments.map((item) => (
-                    <AssignmentCard key={item.assignment_id} item={item} onStart={beginSession} />
+                    <AssignmentCard
+                      key={item.assignment_id}
+                      item={item}
+                      onStart={beginSession}
+                      onViewStudents={handleViewStudentsFromCard}
+                    />
                   ))}
                   {filteredAssignments.length === 0 && <p className="empty-inline">No assignments available.</p>}
+                </div>
+              </section>
+
+              <section
+                id="class-roster-section"
+                ref={classRosterRef}
+                className="section-block class-roster-section"
+                aria-label="Class Roster & Student Profiles"
+              >
+                <div className="section-heading">
+                  <div>
+                    <div className="section-title-row">
+                      <h2>02. Class Roster &amp; Student Profiles</h2>
+                      <span className="count-chip">{String(filteredClassStudents.length).padStart(2, "0")}</span>
+                    </div>
+                    <p>
+                      Click any student to inspect day-wise attendance, subject breakdown, override status, or reset bound devices.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    className="button-secondary class-roster-refresh"
+                    disabled={classRosterLoading || !activeClassTarget}
+                    onClick={() => void loadClassDirectory(activeClassTarget, demoMode)}
+                  >
+                    <RefreshCw size={13} />
+                    {classRosterLoading ? "Loading..." : "Refresh"}
+                  </button>
+                </div>
+
+                {classDirectoryOptions.length > 0 && (
+                  <div className="class-selector-bar">
+                    <div className="class-selector-pills" role="tablist" aria-label="Select class or assignment">
+                      {classDirectoryOptions.map((option) => {
+                        const isSelected = activeClassTarget?.key === option.key
+                        return (
+                          <button
+                            key={option.key}
+                            type="button"
+                            role="tab"
+                            aria-selected={isSelected}
+                            className={`class-pill ${isSelected ? "is-active" : ""}`}
+                            onClick={() => setSelectedClassKey(option.key)}
+                          >
+                            {option.label}
+                          </button>
+                        )
+                      })}
+                    </div>
+                    <label className="class-roster-search">
+                      <Search size={14} />
+                      <input
+                        type="text"
+                        value={classStudentSearch}
+                        onChange={(event) => setClassStudentSearch(event.target.value)}
+                        placeholder="Search student name, roll, or enrollment..."
+                        aria-label="Search class students"
+                      />
+                    </label>
+                  </div>
+                )}
+
+                {classRosterError && (
+                  <div className="inline-feedback is-error" role="alert">
+                    <AlertCircle size={15} />
+                    <span>{classRosterError}</span>
+                    <button
+                      type="button"
+                      className="button-secondary workspace-retry-btn"
+                      onClick={() => void loadClassDirectory(activeClassTarget, demoMode)}
+                    >
+                      Retry
+                    </button>
+                  </div>
+                )}
+
+                <div className="class-roster-card">
+                  <div className="table-wrap">
+                    <table className="roster-table class-directory-table">
+                      <thead>
+                        <tr>
+                          <th>ROLL NO.</th>
+                          <th>STUDENT NAME</th>
+                          <th>ENROLLMENT NO.</th>
+                          <th>LAB BATCH</th>
+                          <th>ATTENDANCE %</th>
+                          <th>DEVICE PASSKEY</th>
+                          <th />
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {classRosterLoading && !classRoster ? (
+                          <tr>
+                            <td colSpan={7} className="empty-row">
+                              Loading enrolled students…
+                            </td>
+                          </tr>
+                        ) : filteredClassStudents.length === 0 ? (
+                          <tr>
+                            <td colSpan={7} className="empty-row">
+                              {classDirectoryOptions.length === 0
+                                ? "No assigned classes available."
+                                : "No students match this class filter."}
+                            </td>
+                          </tr>
+                        ) : (
+                          filteredClassStudents.map((student) => {
+                            const pctTone =
+                              student.attendance_pct >= 75
+                                ? "is-good"
+                                : student.attendance_pct >= 60
+                                  ? "is-warn"
+                                  : "is-low"
+                            return (
+                              <tr
+                                key={student.enrollment_no}
+                                className="clickable-student-row"
+                                tabIndex={0}
+                                role="button"
+                                aria-label={`Open attendance profile for ${student.student_name}`}
+                                onClick={() => void openStudentDrawer(student.enrollment_no)}
+                                onKeyDown={(event) => {
+                                  if (event.key === "Enter" || event.key === " ") {
+                                    event.preventDefault()
+                                    void openStudentDrawer(student.enrollment_no)
+                                  }
+                                }}
+                              >
+                                <td className="roll-number">{student.roll_no}</td>
+                                <td>
+                                  <div className="student-cell">
+                                    <span className="student-avatar">{initials(student.student_name)}</span>
+                                    <span className="student-name">{student.student_name}</span>
+                                  </div>
+                                </td>
+                                <td className="mono-text">{student.enrollment_no}</td>
+                                <td>
+                                  <span className="batch-label">{student.lab_batch ?? "Full Class"}</span>
+                                </td>
+                                <td>
+                                  <div className="directory-pct-cell">
+                                    <span className={`pct-badge ${pctTone}`}>{student.attendance_pct}%</span>
+                                    <div className="tiny-progress">
+                                      <i style={{ width: `${Math.min(100, Math.max(0, student.attendance_pct))}%` }} />
+                                    </div>
+                                    <small className="muted-cell">
+                                      {student.attended}/{student.total}
+                                    </small>
+                                  </div>
+                                </td>
+                                <td>
+                                  {student.biometric_enrolled ? (
+                                    <span
+                                      className="passkey-pill is-bound"
+                                      title={student.device_label ?? "Passkey bound"}
+                                    >
+                                      <ShieldCheck size={11} />
+                                      Bound
+                                    </span>
+                                  ) : (
+                                    <span className="passkey-pill is-unbound">Not enrolled</span>
+                                  )}
+                                </td>
+                                <td className="row-chevron-cell">
+                                  <ChevronRight size={15} />
+                                </td>
+                              </tr>
+                            )
+                          })
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
                 </div>
               </section>
 
@@ -2127,6 +2818,24 @@ export function AttendanceDashboard() {
                           <span className="footer-label">SESSION DURATION</span>
                           <strong>{elapsedLabel}</strong>
                         </div>
+                        <div className={`ble-footer-pill ${session.ble_required ? "is-enabled" : "is-off"}`}>
+                          <Bluetooth size={14} />
+                          <span>
+                            <strong>
+                              {session.ble_required
+                                ? session.ble_strict
+                                  ? "BLE Strict (Web Bluetooth)"
+                                  : "BLE Optional (iOS fallback)"
+                                : "BLE Proximity Off"}
+                            </strong>
+                            {session.ble_required && (
+                              <small>
+                                {session.ble_beacon_name ||
+                                  (session.ble_service_uuid ? "Laptop BLE Service Active" : defaultBeaconName(selectedAssignment.room_no))}
+                              </small>
+                            )}
+                          </span>
+                        </div>
                         <div className="future-indicator">
                           <span className="future-dot" />
                           <span>
@@ -2284,7 +2993,20 @@ export function AttendanceDashboard() {
                     <Radio size={23} />
                   </div>
                   <h2>Ready to take attendance?</h2>
-                  <p>Choose one of your teaching assignments to create a live session and display a QR code for your students.</p>
+                  <p>Configure optional BLE proximity below, then choose an assignment to generate a live session QR code.</p>
+                  <div className="no-session-ble-wrap">
+                    <BleBeaconConfigBar
+                      bleMode={bleMode}
+                      onChangeMode={setBleMode}
+                      beaconName={bleBeaconName}
+                      onChangeBeaconName={(val) => {
+                        setBleBeaconEdited(true)
+                        setBleBeaconName(val)
+                      }}
+                      defaultRoomLabel={defaultBeaconName(primaryAssignment?.room_no)}
+                      compact
+                    />
+                  </div>
                   <button className="button-primary" onClick={() => navigate("My Classes & Schedule")}>
                     View my assignments
                     <ArrowRight size={15} />
@@ -2625,6 +3347,327 @@ export function AttendanceDashboard() {
         </div>
         )
       })()}
+
+      {studentDrawerEnrollmentNo && (
+        <div
+          className="drawer-backdrop"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) {
+              setStudentDrawerEnrollmentNo(null)
+            }
+          }}
+        >
+          <aside className="history-drawer student-detail-drawer" role="dialog" aria-modal="true" aria-labelledby="student-drawer-title">
+            <div className="drawer-top">
+              <button
+                type="button"
+                className="icon-button outlined-icon"
+                onClick={() => setStudentDrawerEnrollmentNo(null)}
+                aria-label="Close student profile"
+              >
+                <ArrowLeft size={17} />
+              </button>
+              <span>STUDENT ATTENDANCE &amp; ACCOUNT</span>
+              <div className="student-drawer-top-actions">
+                {studentDetail && (
+                  <button
+                    type="button"
+                    className="button-secondary student-csv-btn"
+                    onClick={() => exportStudentCsv(studentDetail)}
+                  >
+                    <Download size={13} />
+                    Export Student CSV
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="icon-button outlined-icon"
+                  onClick={() => setStudentDrawerEnrollmentNo(null)}
+                  aria-label="Close drawer"
+                >
+                  <X size={17} />
+                </button>
+              </div>
+            </div>
+
+            <div className="drawer-body">
+              {studentDetailLoading && !studentDetail ? (
+                <div className="student-drawer-loading">
+                  Loading attendance &amp; passkey details for {studentDrawerEnrollmentNo}…
+                </div>
+              ) : studentDetailError && !studentDetail ? (
+                <div className="inline-feedback is-error" role="alert">
+                  <AlertCircle size={15} />
+                  <span>{studentDetailError}</span>
+                  <button
+                    type="button"
+                    className="button-secondary workspace-retry-btn"
+                    onClick={() => void openStudentDrawer(studentDrawerEnrollmentNo)}
+                  >
+                    Retry
+                  </button>
+                </div>
+              ) : studentDetail ? (
+                <>
+                  <div className="student-drawer-header">
+                    <div className="student-drawer-avatar">{initials(studentDetail.student.student_name)}</div>
+                    <div className="student-drawer-identity">
+                      <h2 id="student-drawer-title">{studentDetail.student.student_name}</h2>
+                      <div className="student-drawer-meta">
+                        <span className="mono-chip">{studentDetail.student.enrollment_no}</span>
+                        <span className="meta-chip">Roll #{studentDetail.student.roll_no}</span>
+                        <span className="meta-chip">
+                          {studentDetail.student.branch} - {studentDetail.student.section}
+                        </span>
+                        <span className="meta-chip">
+                          {studentDetail.student.lab_batch
+                            ? `Lab Batch ${studentDetail.student.lab_batch}`
+                            : "Full Class"}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="drawer-metric">
+                    <div>
+                      <span>Attended</span>
+                      <strong className="drawer-present">{studentDetail.summary.attended}</strong>
+                    </div>
+                    <div>
+                      <span>Missed</span>
+                      <strong className="drawer-absent">{studentDetail.summary.missed}</strong>
+                    </div>
+                    <div>
+                      <span>Overall %</span>
+                      <strong>{studentDetail.summary.percentage}%</strong>
+                    </div>
+                  </div>
+
+                  <div className="drawer-section-block">
+                    <div className="drawer-section-title">Subject-wise breakdown</div>
+                    {studentDetail.subject_breakdown.length === 0 ? (
+                      <p className="empty-inline">No subject sessions recorded yet.</p>
+                    ) : (
+                      <div className="subject-breakdown-list">
+                        {studentDetail.subject_breakdown.map((sub) => (
+                          <div key={sub.subject_id} className="subject-breakdown-item">
+                            <div className="subject-breakdown-top">
+                              <span className="subject-breakdown-name">
+                                <b>{sub.subject_id}</b> · {sub.subject_name}
+                              </span>
+                              <span className="subject-breakdown-stat">
+                                {sub.attended}/{sub.total} ({sub.percentage}%)
+                              </span>
+                            </div>
+                            <div className="drawer-progress">
+                              <i style={{ width: `${Math.min(100, Math.max(0, sub.percentage))}%` }} />
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="device-security-box">
+                    <div className="device-security-head">
+                      <div className="device-security-title">
+                        <span className="device-security-icon">
+                          <Smartphone size={16} />
+                        </span>
+                        <div>
+                          <div className="panel-kicker">ACCOUNT &amp; DEVICE SECURITY</div>
+                          <strong>
+                            {studentDetail.student.biometric_enrolled
+                              ? `Bound: ${
+                                  studentDetail.student.passkeys
+                                    .map((pk) => pk.device_label || "Registered passkey")
+                                    .join(", ") || "Registered phone passkey"
+                                }`
+                              : "Not enrolled"}
+                          </strong>
+                          <span>
+                            {studentDetail.student.biometric_enrolled
+                              ? "Student attendance is locked to this device passkey."
+                              : "No phone passkey bound. Student can enroll on next check-in."}
+                          </span>
+                        </div>
+                      </div>
+                      <span
+                        className={`passkey-pill ${studentDetail.student.biometric_enrolled ? "is-bound" : "is-unbound"}`}
+                      >
+                        {studentDetail.student.biometric_enrolled ? (
+                          <>
+                            <ShieldCheck size={11} />
+                            Bound
+                          </>
+                        ) : (
+                          "Not enrolled"
+                        )}
+                      </span>
+                    </div>
+
+                    <div className="device-security-actions">
+                      {confirmDrawerDeviceReset ? (
+                        <div className="device-reset-confirm-group" role="group" aria-label="Confirm bound device reset">
+                          <button
+                            type="button"
+                            className="button-danger device-reset-confirm-btn"
+                            disabled={drawerResetPending}
+                            onClick={() => void handleDrawerDeviceReset()}
+                          >
+                            <RotateCcw size={13} />
+                            {drawerResetPending ? "Resetting..." : "Confirm Reset"}
+                          </button>
+                          <button
+                            type="button"
+                            className="button-secondary device-reset-cancel-btn"
+                            disabled={drawerResetPending}
+                            onClick={() => setConfirmDrawerDeviceReset(false)}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          className="button-secondary drawer-reset-device-btn"
+                          disabled={drawerResetPending}
+                          onClick={() => void handleDrawerDeviceReset()}
+                        >
+                          <RotateCcw size={13} />
+                          Reset Bound Device
+                        </button>
+                      )}
+                    </div>
+
+                    {drawerResetFeedback && (
+                      <div
+                        className={`inline-feedback ${
+                          drawerResetFeedback.tone === "error"
+                            ? "is-error"
+                            : drawerResetFeedback.tone === "info"
+                              ? "is-info"
+                              : "is-success"
+                        }`}
+                        role={drawerResetFeedback.tone === "error" ? "alert" : "status"}
+                      >
+                        {drawerResetFeedback.tone === "error" ? (
+                          <AlertCircle size={14} />
+                        ) : drawerResetFeedback.tone === "info" ? (
+                          <CircleHelp size={14} />
+                        ) : (
+                          <CheckCircle2 size={14} />
+                        )}
+                        <span>{drawerResetFeedback.text}</span>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="drawer-section-block">
+                    <div className="drawer-history-head">
+                      <div className="drawer-section-title">Day-wise attendance history</div>
+                      <span className="count-chip">{String(filteredStudentDayWise.length).padStart(2, "0")}</span>
+                    </div>
+
+                    <div className="drawer-history-tools">
+                      <div className="roster-tabs">
+                        {(["All", "PRESENT", "ABSENT", "PENDING"] as RosterFilter[]).map((statusOption) => (
+                          <button
+                            key={statusOption}
+                            type="button"
+                            className={studentHistoryFilter === statusOption ? "roster-tab active" : "roster-tab"}
+                            onClick={() => setStudentHistoryFilter(statusOption)}
+                          >
+                            {statusOption === "All" ? "All" : statusOption}
+                          </button>
+                        ))}
+                      </div>
+                      <label className="search-field drawer-history-search">
+                        <Search size={13} />
+                        <input
+                          type="text"
+                          value={studentHistorySearch}
+                          onChange={(event) => setStudentHistorySearch(event.target.value)}
+                          placeholder="Filter subject or date..."
+                          aria-label="Filter student day-wise attendance"
+                        />
+                      </label>
+                    </div>
+
+                    <div className="table-wrap drawer-history-table-wrap">
+                      <table className="roster-table drawer-daywise-table">
+                        <thead>
+                          <tr>
+                            <th>DATE</th>
+                            <th>SUBJECT</th>
+                            <th>TIME</th>
+                            <th>BLE</th>
+                            <th>STATUS</th>
+                            <th>OVERRIDE</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {filteredStudentDayWise.map((row) => {
+                            const isPresent = row.status === "PRESENT"
+                            const nextStatus: AttendanceStatus = isPresent ? "ABSENT" : "PRESENT"
+                            const isRowBusy = drawerOverridingSessionId === row.session_id
+                            return (
+                              <tr key={`${row.session_id}-${row.assignment_id}`}>
+                                <td>
+                                  <div className="daywise-date-cell">
+                                    <strong>{formatDate(row.session_date)}</strong>
+                                    <span>{row.room_no}</span>
+                                  </div>
+                                </td>
+                                <td>
+                                  <div className="daywise-subject-cell">
+                                    <strong>{row.subject_id}</strong>
+                                    <span>{row.subject_name}</span>
+                                  </div>
+                                </td>
+                                <td className="mono-text">
+                                  {formatShortTime(row.started_at)} – {formatShortTime(row.closed_at)}
+                                </td>
+                                <td>
+                                  {row.ble_verified ? (
+                                    <BleVerifiedPill deviceName={row.ble_device_name} />
+                                  ) : (
+                                    <span className="muted-cell">—</span>
+                                  )}
+                                </td>
+                                <td>
+                                  <StatusPill status={row.status} />
+                                </td>
+                                <td>
+                                  <button
+                                    type="button"
+                                    className={`override-btn ${isPresent ? "mark-absent" : "mark-present"}`}
+                                    disabled={drawerOverridingSessionId !== null}
+                                    onClick={() => void handleDrawerDayWiseOverride(row, nextStatus)}
+                                  >
+                                    {isRowBusy ? "Saving..." : isPresent ? "Mark Absent" : "Mark Present"}
+                                  </button>
+                                </td>
+                              </tr>
+                            )
+                          })}
+                          {filteredStudentDayWise.length === 0 && (
+                            <tr>
+                              <td colSpan={6} className="empty-row">
+                                No attendance records match this filter.
+                              </td>
+                            </tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </>
+              ) : null}
+            </div>
+          </aside>
+        </div>
+      )}
 
       {toast && (
         <div className="toast-message" role="status">

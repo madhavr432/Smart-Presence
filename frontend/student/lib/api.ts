@@ -54,6 +54,64 @@ export interface BiometricProof {
   credential: AuthenticationResponseJSON | { demo: true }
 }
 
+export interface BleProof {
+  verified: boolean
+  device_name?: string
+  device_id?: string
+  service_uuid?: string
+  rssi?: number
+  supported: boolean
+}
+
+export class BleUnsupportedError extends Error {
+  unsupported = true as const
+
+  constructor(
+    message = "Web Bluetooth is not supported in this browser (such as iOS Safari)."
+  ) {
+    super(message)
+    this.name = "BleUnsupportedError"
+  }
+}
+
+interface WebBluetoothAdvertisingEvent extends Event {
+  readonly rssi?: number
+}
+
+interface WebBluetoothGattServer {
+  readonly connected?: boolean
+  connect(): Promise<WebBluetoothGattServer>
+  getPrimaryService(service: string): Promise<unknown>
+  disconnect(): void
+}
+
+interface WebBluetoothDevice extends EventTarget {
+  readonly id: string
+  readonly name?: string
+  readonly gatt?: WebBluetoothGattServer
+  watchAdvertisements?: (options?: { signal?: AbortSignal }) => Promise<void>
+}
+
+type WebBluetoothScanFilter =
+  | { namePrefix: string; services?: string[] }
+  | { services: string[] }
+
+type WebBluetoothRequestDeviceOptions =
+  | {
+      filters: WebBluetoothScanFilter[]
+      optionalServices?: string[]
+    }
+  | {
+      acceptAllDevices: boolean
+      optionalServices?: string[]
+    }
+
+interface WebBluetoothNavigator {
+  bluetooth?: {
+    requestDevice(options: WebBluetoothRequestDeviceOptions): Promise<WebBluetoothDevice>
+  }
+}
+
 export interface EnrollBiometricResponse {
   message: string
   passkey_id: number
@@ -87,6 +145,10 @@ export interface ActiveSessionItem {
   status?: string
   already_marked?: boolean
   marked_status?: AttendanceStatus | null
+  ble_required?: boolean
+  ble_strict?: boolean
+  ble_beacon_name?: string | null
+  ble_service_uuid?: string | null
 }
 
 export interface HistoryItem {
@@ -435,6 +497,18 @@ export async function fetchStudentDashboard(
             rawActiveSession.marked_status === "ABSENT"
               ? rawActiveSession.marked_status
               : null,
+          ble_required: Boolean(rawActiveSession.ble_required),
+          ble_strict: Boolean(rawActiveSession.ble_strict),
+          ble_beacon_name:
+            typeof rawActiveSession.ble_beacon_name === "string" &&
+            rawActiveSession.ble_beacon_name.trim()
+              ? rawActiveSession.ble_beacon_name.trim()
+              : null,
+          ble_service_uuid:
+            typeof rawActiveSession.ble_service_uuid === "string" &&
+            rawActiveSession.ble_service_uuid.trim()
+              ? rawActiveSession.ble_service_uuid.trim()
+              : null,
         }
       : null,
     subjects,
@@ -686,11 +760,169 @@ export async function requestBiometricAssertion(
   }
 }
 
+export function isWebBluetoothSupported(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof navigator !== "undefined" &&
+    "bluetooth" in navigator &&
+    window.isSecureContext &&
+    Boolean((navigator as Navigator & WebBluetoothNavigator).bluetooth?.requestDevice)
+  )
+}
+
+async function readBleRssi(device: WebBluetoothDevice): Promise<number | undefined> {
+  const watchAdvertisements = device.watchAdvertisements
+  if (typeof watchAdvertisements !== "function") {
+    return undefined
+  }
+  const controller = new AbortController()
+  let timeoutId: ReturnType<typeof setTimeout> | null = null
+
+  return new Promise<number | undefined>((resolve) => {
+    let settled = false
+    const finish = (rssi?: number) => {
+      if (settled) return
+      settled = true
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId)
+        timeoutId = null
+      }
+      device.removeEventListener("advertisementreceived", onAdvertisement)
+      try {
+        controller.abort()
+      } catch {
+        // Ignore abort cleanup errors
+      }
+      resolve(rssi)
+    }
+
+    const onAdvertisement = (event: Event) => {
+      const adv = event as WebBluetoothAdvertisingEvent
+      if (typeof adv.rssi === "number" && Number.isFinite(adv.rssi)) {
+        finish(adv.rssi)
+      }
+    }
+
+    device.addEventListener("advertisementreceived", onAdvertisement)
+    timeoutId = setTimeout(() => finish(undefined), 2000)
+
+    try {
+      void watchAdvertisements.call(device, { signal: controller.signal }).catch(() => {
+        finish(undefined)
+      })
+    } catch {
+      finish(undefined)
+    }
+  })
+}
+
+export async function scanBleProximity(options: {
+  expectedName?: string | null
+  expectedServiceUuid?: string | null
+  demoMode: boolean
+}): Promise<BleProof> {
+  const expectedName = options.expectedName?.trim() || ""
+  const expectedServiceUuid = (options.expectedServiceUuid?.trim() || "").toLowerCase()
+
+  if (options.demoMode) {
+    await new Promise((resolve) => setTimeout(resolve, 400))
+    return {
+      verified: true,
+      device_name: expectedName || "SmartPresence-Laptop",
+      service_uuid: expectedServiceUuid || undefined,
+      rssi: -54,
+      supported: true,
+    }
+  }
+
+  if (!isWebBluetoothSupported()) {
+    throw new BleUnsupportedError(
+      "Web Bluetooth is not supported in this browser (such as iOS Safari)."
+    )
+  }
+
+  const bluetooth = (navigator as Navigator & WebBluetoothNavigator).bluetooth
+  if (!bluetooth?.requestDevice) {
+    throw new BleUnsupportedError(
+      "Web Bluetooth is not supported in this browser (such as iOS Safari)."
+    )
+  }
+
+  const requestOptions: WebBluetoothRequestDeviceOptions = expectedName
+    ? {
+        filters: [
+          expectedServiceUuid
+            ? { namePrefix: expectedName, services: [expectedServiceUuid] }
+            : { namePrefix: expectedName },
+        ],
+        optionalServices: expectedServiceUuid ? [expectedServiceUuid] : [],
+      }
+    : expectedServiceUuid
+      ? {
+          filters: [{ services: [expectedServiceUuid] }],
+          optionalServices: [expectedServiceUuid],
+        }
+      : {
+          acceptAllDevices: true,
+        }
+
+  let device: WebBluetoothDevice
+  try {
+    device = await bluetooth.requestDevice(requestOptions)
+  } catch (caught) {
+    const errName = caught instanceof Error ? caught.name : ""
+    if (errName === "NotFoundError" || errName === "AbortError") {
+      throw new Error(
+        "Bluetooth scan cancelled or matching classroom beacon not found nearby."
+      )
+    }
+    if (errName === "NotSupportedError") {
+      throw new BleUnsupportedError(
+        "Web Bluetooth is not supported in this browser (such as iOS Safari)."
+      )
+    }
+    if (errName === "SecurityError") {
+      throw new Error(
+        "Bluetooth access was blocked by browser security policy. Open Smart Presence over HTTPS."
+      )
+    }
+    throw new Error(
+      caught instanceof Error && caught.message.trim()
+        ? caught.message
+        : "Bluetooth scan failed. Please try again."
+    )
+  }
+
+  if (expectedServiceUuid && device.gatt) {
+    try {
+      const server = await device.gatt.connect()
+      await server.getPrimaryService(expectedServiceUuid)
+      server.disconnect()
+    } catch {
+      throw new Error(
+        "Could not verify the Smart Presence BLE service on that device. Move closer to the instructor's laptop and retry."
+      )
+    }
+  }
+
+  const rssi = await readBleRssi(device)
+
+  return {
+    verified: true,
+    device_name: device.name || expectedName || "Smart Presence Laptop",
+    device_id: device.id,
+    service_uuid: expectedServiceUuid || undefined,
+    rssi,
+    supported: true,
+  }
+}
+
 export async function markAttendance(
   sessionToken: string,
   accessToken: string,
   demoMode: boolean,
-  biometricProof?: BiometricProof
+  biometricProof?: BiometricProof,
+  bleProof?: BleProof
 ): Promise<MarkResponse> {
   if (demoMode) {
     await new Promise((resolve) => setTimeout(resolve, 500))
@@ -720,13 +952,18 @@ export async function markAttendance(
   const headers: Record<string, string> = {
     Authorization: `Bearer ${accessToken}`,
   }
-  let requestBody: string | undefined
+  const payload: Record<string, unknown> = {}
   if (biometricProof) {
+    payload.challenge_id = biometricProof.challenge_id
+    payload.credential = biometricProof.credential
+  }
+  if (bleProof) {
+    payload.ble_proof = bleProof
+  }
+  let requestBody: string | undefined
+  if (Object.keys(payload).length > 0) {
     headers["Content-Type"] = "application/json"
-    requestBody = JSON.stringify({
-      challenge_id: biometricProof.challenge_id,
-      credential: biometricProof.credential,
-    })
+    requestBody = JSON.stringify(payload)
   }
 
   const response = await fetch(
@@ -766,6 +1003,17 @@ export async function markAttendance(
 
   if (response.status === 403) {
     const lowerDetail = detail.toLowerCase()
+    if (
+      lowerDetail.includes("ble") ||
+      lowerDetail.includes("bluetooth") ||
+      lowerDetail.includes("beacon") ||
+      lowerDetail.includes("proximity")
+    ) {
+      return {
+        status: 403,
+        message: detail || "BLE classroom proximity verification is required for this session",
+      }
+    }
     if (
       lowerDetail.includes("biometric") ||
       lowerDetail.includes("fingerprint") ||
@@ -840,6 +1088,10 @@ export const demoActiveSession: ActiveSessionItem = {
   status: "OPEN",
   already_marked: false,
   marked_status: null,
+  ble_required: false,
+  ble_strict: false,
+  ble_beacon_name: "SmartPresence-Room101",
+  ble_service_uuid: null,
 }
 
 export const demoSubjects: SubjectItem[] = [
