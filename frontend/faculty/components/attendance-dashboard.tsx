@@ -3,6 +3,7 @@
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { QRCodeSVG } from "qrcode.react"
 import {
+  AlertCircle,
   ArrowDownToLine,
   ArrowLeft,
   ArrowRight,
@@ -63,6 +64,7 @@ import {
   mockFacultyProfile,
   mockHistory,
   mockStudents,
+  overrideStudentAttendance,
   setAccessToken,
   startSession,
 } from "@/lib/api"
@@ -77,6 +79,7 @@ type StoredAuth = {
 }
 
 const AUTH_STORAGE_KEY = "smart_presence_faculty_auth"
+const HISTORY_PAGE_SIZE = 10
 
 const navItems: { label: View; icon: typeof LayoutDashboard }[] = [
   { label: "Overview", icon: LayoutDashboard },
@@ -95,10 +98,34 @@ function classLabel(item: Assignment) {
   return `${item.branch} - ${item.section}`
 }
 
+function parseHistoryDate(date: string): Date {
+  return new Date(date.includes("T") ? date : `${date}T12:00:00`)
+}
+
 function formatDate(date: string) {
-  const parsed = new Date(date.includes("T") ? date : `${date}T12:00:00`)
+  const parsed = parseHistoryDate(date)
   if (Number.isNaN(parsed.getTime())) return date
   return parsed.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })
+}
+
+function getSessionTotal(row: SessionRecord): number {
+  return row.total_eligible ?? row.present + row.absent + (row.pending ?? 0)
+}
+
+function getPaginationPages(current: number, total: number): Array<number | "ellipsis"> {
+  if (total <= 7) {
+    return Array.from({ length: total }, (_, index) => index + 1)
+  }
+  const pages: Array<number | "ellipsis"> = [1]
+  const start = Math.max(2, current - 1)
+  const end = Math.min(total - 1, current + 1)
+  if (start > 2) pages.push("ellipsis")
+  for (let page = start; page <= end; page += 1) {
+    pages.push(page)
+  }
+  if (end < total - 1) pages.push("ellipsis")
+  pages.push(total)
+  return pages
 }
 
 function formatShortTime(value: string | null) {
@@ -200,7 +227,21 @@ function AssignmentCard({ item, onStart }: { item: Assignment; onStart: (item: A
   )
 }
 
-function AttendanceTable({ students, filter, query }: { students: Student[]; filter: RosterFilter; query: string }) {
+function AttendanceTable({
+  students,
+  filter,
+  query,
+  canOverride = false,
+  overridingEnrollmentNo = null,
+  onOverride,
+}: {
+  students: Student[]
+  filter: RosterFilter
+  query: string
+  canOverride?: boolean
+  overridingEnrollmentNo?: string | null
+  onOverride?: (student: Student, nextStatus: AttendanceStatus) => void
+}) {
   const normalizedQuery = query.trim().toLowerCase()
   const visible = students.filter(
     (student) =>
@@ -219,31 +260,49 @@ function AttendanceTable({ students, filter, query }: { students: Student[]; fil
             <th>LAB BATCH</th>
             <th>MARKED AT</th>
             <th>STATUS</th>
+            {onOverride && <th>OVERRIDE</th>}
           </tr>
         </thead>
         <tbody>
-          {visible.map((student) => (
-            <tr key={student.enrollment_no}>
-              <td className="roll-number">{student.roll_no}</td>
-              <td>
-                <div className="student-cell">
-                  <span className="student-avatar">{initials(student.student_name)}</span>
-                  <span className="student-name">{student.student_name}</span>
-                </div>
-              </td>
-              <td className="mono-text">{student.enrollment_no}</td>
-              <td>
-                <span className="batch-label">{student.lab_batch ?? "Full Class"}</span>
-              </td>
-              <td className="muted-cell">{formatShortTime(student.marked_at)}</td>
-              <td>
-                <StatusPill status={student.status} />
-              </td>
-            </tr>
-          ))}
+          {visible.map((student) => {
+            const isPresent = student.status === "PRESENT"
+            const nextStatus: AttendanceStatus = isPresent ? "ABSENT" : "PRESENT"
+            const isBusy = overridingEnrollmentNo === student.enrollment_no
+            return (
+              <tr key={student.enrollment_no}>
+                <td className="roll-number">{student.roll_no}</td>
+                <td>
+                  <div className="student-cell">
+                    <span className="student-avatar">{initials(student.student_name)}</span>
+                    <span className="student-name">{student.student_name}</span>
+                  </div>
+                </td>
+                <td className="mono-text">{student.enrollment_no}</td>
+                <td>
+                  <span className="batch-label">{student.lab_batch ?? "Full Class"}</span>
+                </td>
+                <td className="muted-cell">{formatShortTime(student.marked_at)}</td>
+                <td>
+                  <StatusPill status={student.status} />
+                </td>
+                {onOverride && (
+                  <td>
+                    <button
+                      type="button"
+                      className={`override-btn ${isPresent ? "mark-absent" : "mark-present"}`}
+                      disabled={!canOverride || Boolean(overridingEnrollmentNo)}
+                      onClick={() => onOverride(student, nextStatus)}
+                    >
+                      {isBusy ? "Saving..." : isPresent ? "Mark Absent" : "Mark Present"}
+                    </button>
+                  </td>
+                )}
+              </tr>
+            )
+          })}
           {visible.length === 0 && (
             <tr>
-              <td colSpan={6} className="empty-row">
+              <td colSpan={onOverride ? 7 : 6} className="empty-row">
                 No students match this filter.
               </td>
             </tr>
@@ -278,16 +337,22 @@ export function AttendanceDashboard() {
   const [students, setStudents] = useState<Student[]>([])
   const [filter, setFilter] = useState<RosterFilter>("All")
   const [query, setQuery] = useState("")
-  const [search, setSearch] = useState("")
+  const [topSearch, setTopSearch] = useState("")
+  const [historySearch, setHistorySearch] = useState("")
+  const [historyPage, setHistoryPage] = useState(1)
   const [projector, setProjector] = useState(false)
   const [confirmClose, setConfirmClose] = useState(false)
   const [drawer, setDrawer] = useState<SessionRecord | null>(null)
   const [copied, setCopied] = useState(false)
   const [elapsed, setElapsed] = useState(0)
   const [toast, setToast] = useState("")
+  const [workspaceError, setWorkspaceError] = useState("")
   const [historyFilter, setHistoryFilter] = useState("All sessions")
   const [startingId, setStartingId] = useState<number | null>(null)
+  const [overridingEnrollmentNo, setOverridingEnrollmentNo] = useState<string | null>(null)
   const qrContainerRef = useRef<HTMLDivElement | null>(null)
+  const rosterSearchRef = useRef<HTMLInputElement | null>(null)
+  const sessionRef = useRef<AttendanceSession | null>(null)
 
   const today = new Intl.DateTimeFormat("en-US", {
     weekday: "long",
@@ -327,6 +392,11 @@ export function AttendanceDashboard() {
       setMobileNav(false)
       setConfirmClose(false)
       setDrawer(null)
+      setWorkspaceError("")
+      setOverridingEnrollmentNo(null)
+      setTopSearch("")
+      setHistorySearch("")
+      setHistoryPage(1)
       setView("Overview")
       if (message) setToast(message)
     },
@@ -336,6 +406,7 @@ export function AttendanceDashboard() {
   const loadWorkspace = useCallback(
     async (mode: boolean, fallbackProfile?: FacultyProfile) => {
       if (mode) {
+        setWorkspaceError("")
         setFaculty(mockFacultyProfile)
         setAssignmentsList(fallbackAssignments)
         setHistoryList(mockHistory)
@@ -357,6 +428,20 @@ export function AttendanceDashboard() {
       if (unauthorized) {
         signOut("Session expired. Please sign in again.")
         return
+      }
+
+      const rejected = [
+        { label: "profile", res: profileRes },
+        { label: "assignments", res: assignmentsRes },
+        { label: "sessions", res: sessionsRes },
+        { label: "student count", res: countRes },
+      ].filter((entry): entry is { label: string; res: PromiseRejectedResult } => entry.res.status === "rejected")
+
+      let loadErrorMessage = ""
+      if (rejected.length > 0) {
+        const firstReason = rejected[0].res.reason
+        const detail = firstReason instanceof Error ? firstReason.message : "Unexpected API error"
+        loadErrorMessage = `Failed to load ${rejected.map((item) => item.label).join(", ")}: ${detail}`
       }
 
       const resolvedFaculty = profileRes.status === "fulfilled" ? profileRes.value : fallbackProfile
@@ -416,7 +501,7 @@ export function AttendanceDashboard() {
             start_time: openSession.started_at,
             end_time: "",
             room_no: "",
-            enrolled: openSession.total_eligible ?? openSession.present + openSession.absent,
+            enrolled: getSessionTotal(openSession),
           }
           setSelectedAssignment(matchedAssignment ?? fallbackAssignment)
           setSession(restoredSession)
@@ -429,13 +514,20 @@ export function AttendanceDashboard() {
               signOut("Session expired. Please sign in again.")
               return
             }
+            const rosterError = err instanceof Error ? err.message : "Could not load active session roster"
+            loadErrorMessage = loadErrorMessage ? `${loadErrorMessage} · ${rosterError}` : rosterError
             setStudents([])
           }
-        } else {
-          setSession((prev) => (prev?.status === "OPEN" ? null : prev))
-          setSelectedAssignment((prev) => (prev ? null : prev))
-          setStudents((prev) => (prev.length > 0 ? [] : prev))
+        } else if (sessionRef.current?.status !== "CLOSED") {
+          setSession(null)
+          setSelectedAssignment(null)
+          setStudents([])
         }
+      }
+
+      setWorkspaceError(loadErrorMessage)
+      if (loadErrorMessage) {
+        setToast(loadErrorMessage)
       }
     },
     [persistAuth, signOut],
@@ -493,6 +585,24 @@ export function AttendanceDashboard() {
     const timer = window.setInterval(tick, 1000)
     return () => window.clearInterval(timer)
   }, [session])
+
+  useEffect(() => {
+    sessionRef.current = session
+  }, [session])
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        if (view === "Live Session" && rosterSearchRef.current) {
+          event.preventDefault()
+          rosterSearchRef.current.focus()
+          rosterSearchRef.current.select()
+        }
+      }
+    }
+    window.addEventListener("keydown", handleKeyDown)
+    return () => window.removeEventListener("keydown", handleKeyDown)
+  }, [view])
 
   useEffect(() => {
     if (!toast) return
@@ -577,31 +687,45 @@ export function AttendanceDashboard() {
   const elapsedLabel = `${String(Math.floor(elapsed / 3600)).padStart(2, "0")}:${String(Math.floor((elapsed % 3600) / 60)).padStart(2, "0")}:${String(elapsed % 60).padStart(2, "0")}`
 
   const filteredAssignments = useMemo(() => {
-    const q = search.trim().toLowerCase()
+    const q = topSearch.trim().toLowerCase()
     if (!q) return assignmentsList
     return assignmentsList.filter((item) =>
       `${item.subject_id} ${item.subject_name} ${item.branch} ${item.section} ${item.room_no}`.toLowerCase().includes(q),
     )
-  }, [assignmentsList, search])
+  }, [assignmentsList, topSearch])
 
   const visibleHistory = useMemo(() => {
-    const q = search.trim().toLowerCase()
+    const q = historySearch.trim().toLowerCase()
+    const weekCutoff = Date.now() - 7 * 86400000
     return historyList.filter((row) => {
+      const parsedDate = parseHistoryDate(row.session_date)
       const matchesTime =
         historyFilter === "All sessions" ||
-        (historyFilter === "This week" && new Date(`${row.session_date}T12:00:00`) >= new Date(Date.now() - 7 * 86400000))
+        (historyFilter === "This week" && !Number.isNaN(parsedDate.getTime()) && parsedDate.getTime() >= weekCutoff)
       const matchesSearch =
         !q || `${row.subject_name} ${row.branch_section} ${row.session_id} ${row.session_token}`.toLowerCase().includes(q)
       return matchesTime && matchesSearch
     })
-  }, [historyFilter, historyList, search])
+  }, [historyFilter, historyList, historySearch])
+
+  const totalHistoryPages = Math.max(1, Math.ceil(visibleHistory.length / HISTORY_PAGE_SIZE))
+  const currentHistoryPage = Math.min(historyPage, totalHistoryPages)
+  const historyStartIndex = (currentHistoryPage - 1) * HISTORY_PAGE_SIZE
+  const paginatedHistory = useMemo(
+    () => visibleHistory.slice(historyStartIndex, historyStartIndex + HISTORY_PAGE_SIZE),
+    [historyStartIndex, visibleHistory],
+  )
+  const historyPages = useMemo(
+    () => getPaginationPages(currentHistoryPage, totalHistoryPages),
+    [currentHistoryPage, totalHistoryPages],
+  )
 
   const averageAttendance = useMemo(() => {
     if (historyList.length === 0) return demoMode ? 87 : 0
     const totals = historyList.reduce(
       (acc, row) => {
         acc.present += row.present
-        acc.total += row.total_eligible ?? row.present + row.absent
+        acc.total += getSessionTotal(row)
         return acc
       },
       { present: 0, total: 0 },
@@ -648,6 +772,18 @@ export function AttendanceDashboard() {
   async function handleEnterDemoMode() {
     setLoginError("")
     setLoginPending(true)
+    setSession(null)
+    setSelectedAssignment(null)
+    setStudents([])
+    setQrImageUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev)
+      return null
+    })
+    setDrawer(null)
+    setConfirmClose(false)
+    setWorkspaceError("")
+    setOverridingEnrollmentNo(null)
+    setHistoryPage(1)
     try {
       const result = await loginFaculty(mockFacultyProfile.email, "", true)
       setDemoMode(true)
@@ -900,6 +1036,66 @@ export function AttendanceDashboard() {
     window.setTimeout(() => setCopied(false), 1800)
   }
 
+  async function handleOverrideStudent(student: Student, nextStatus: AttendanceStatus) {
+    if (!session || overridingEnrollmentNo) return
+    setOverridingEnrollmentNo(student.enrollment_no)
+    try {
+      const result = await overrideStudentAttendance(session.session_token, student.enrollment_no, nextStatus, demoMode)
+      const resolvedStatus = result.status ?? nextStatus
+      const resolvedMarkedAt =
+        result.marked_at !== undefined
+          ? result.marked_at
+          : new Date().toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" })
+
+      const updatedRoster = students.map((item) =>
+        item.enrollment_no === student.enrollment_no
+          ? { ...item, status: resolvedStatus, marked_at: resolvedMarkedAt }
+          : item,
+      )
+      setStudents(updatedRoster)
+
+      const nextPresent = updatedRoster.filter((item) => item.status === "PRESENT").length
+      const nextAbsent = updatedRoster.filter((item) => item.status === "ABSENT").length
+      const nextPending = updatedRoster.filter((item) => item.status === "PENDING").length
+
+      setHistoryList((prev) =>
+        prev.map((row) =>
+          row.session_token === session.session_token
+            ? {
+                ...row,
+                present: nextPresent,
+                absent: nextAbsent,
+                pending: nextPending,
+                total_eligible: updatedRoster.length,
+              }
+            : row,
+        ),
+      )
+
+      setDrawer((prev) =>
+        prev && prev.session_token === session.session_token
+          ? {
+              ...prev,
+              present: nextPresent,
+              absent: nextAbsent,
+              pending: nextPending,
+              total_eligible: updatedRoster.length,
+            }
+          : prev,
+      )
+
+      setToast(`${student.student_name} marked ${resolvedStatus.toLowerCase()}`)
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        signOut("Session expired. Please sign in again.")
+      } else {
+        setToast(err instanceof Error ? err.message : "Could not update student attendance.")
+      }
+    } finally {
+      setOverridingEnrollmentNo(null)
+    }
+  }
+
   function exportCsv() {
     const rows = [
       ["session_date", "subject_name", "branch_section", "lab_batch", "started_at", "closed_at", "present", "absent", "status"],
@@ -923,9 +1119,76 @@ export function AttendanceDashboard() {
     const link = document.createElement("a")
     link.href = url
     link.download = "smart-presence-attendance-history.csv"
+    document.body.appendChild(link)
     link.click()
-    URL.revokeObjectURL(url)
+    link.remove()
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
     setToast("Attendance history exported")
+  }
+
+  async function exportSessionReport(record: SessionRecord) {
+    let roster: Student[] = []
+    if (session?.session_token === record.session_token && students.length > 0) {
+      roster = students
+    } else if (!demoMode) {
+      try {
+        roster = await fetchSessionRoster(record.session_token, false)
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          signOut("Session expired. Please sign in again.")
+          return
+        }
+        roster = []
+      }
+    }
+
+    const total = getSessionTotal(record)
+    const pct = total > 0 ? Math.round((record.present / total) * 100) : 0
+    const rows: string[][] = [
+      ["Session Summary", ""],
+      ["Session ID", String(record.session_id)],
+      ["Session Token", record.session_token],
+      ["Date", record.session_date],
+      ["Subject", record.subject_name],
+      ["Class", record.branch_section],
+      ["Batch", record.lab_batch ?? "Full class"],
+      ["Started At", formatShortTime(record.started_at)],
+      ["Closed At", formatShortTime(record.closed_at)],
+      ["Status", record.status],
+      ["Present", String(record.present)],
+      ["Absent", String(record.absent)],
+      ["Total Eligible", String(total)],
+      ["Attendance %", `${pct}%`],
+    ]
+
+    if (roster.length > 0) {
+      rows.push([])
+      rows.push(["Roll No.", "Enrollment No.", "Student Name", "Lab Batch", "Status", "Marked At"])
+      for (const student of roster) {
+        rows.push([
+          String(student.roll_no),
+          student.enrollment_no,
+          student.student_name,
+          student.lab_batch ?? "Full class",
+          student.status,
+          formatShortTime(student.marked_at),
+        ])
+      }
+    }
+
+    const csv = rows
+      .map((row) => row.map((cell) => `"${cell.replaceAll('"', '""')}"`).join(","))
+      .join("\n")
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8" })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement("a")
+    link.href = url
+    link.download = `session-${record.session_token}.csv`
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    setToast(`Exported session report for ${record.session_token}`)
   }
 
   function navigate(next: View) {
@@ -1123,10 +1386,10 @@ export function AttendanceDashboard() {
             <label className="top-search">
               <Search size={16} />
               <input
-                value={search}
-                onChange={(event) => setSearch(event.target.value)}
-                placeholder="Search classes, subjects, or tokens..."
-                aria-label="Search classes, subjects, or tokens"
+                value={topSearch}
+                onChange={(event) => setTopSearch(event.target.value)}
+                placeholder="Search classes or subjects..."
+                aria-label="Search classes or subjects"
               />
             </label>
             <button
@@ -1167,6 +1430,31 @@ export function AttendanceDashboard() {
         </header>
 
         <main className="page-content">
+          {workspaceError && (
+            <div className="workspace-error-banner" role="alert">
+              <div className="workspace-error-copy">
+                <AlertCircle size={17} />
+                <span>{workspaceError}</span>
+              </div>
+              <div className="workspace-error-actions">
+                <button
+                  type="button"
+                  className="button-secondary workspace-retry-btn"
+                  onClick={() => void loadWorkspace(demoMode, faculty)}
+                >
+                  Retry
+                </button>
+                <button
+                  type="button"
+                  className="icon-button"
+                  aria-label="Dismiss error"
+                  onClick={() => setWorkspaceError("")}
+                >
+                  <X size={15} />
+                </button>
+              </div>
+            </div>
+          )}
           {view === "Overview" && (
             <>
               <div className="page-heading">
@@ -1641,6 +1929,7 @@ export function AttendanceDashboard() {
                         <label className="search-field">
                           <Search size={15} />
                           <input
+                            ref={rosterSearchRef}
                             value={query}
                             onChange={(event) => setQuery(event.target.value)}
                             placeholder="Search students"
@@ -1650,7 +1939,14 @@ export function AttendanceDashboard() {
                         </label>
                       </div>
 
-                      <AttendanceTable students={students} filter={filter} query={query} />
+                      <AttendanceTable
+                        students={students}
+                        filter={filter}
+                        query={query}
+                        canOverride={Boolean(session)}
+                        overridingEnrollmentNo={overridingEnrollmentNo}
+                        onOverride={handleOverrideStudent}
+                      />
 
                       {session.status === "OPEN" ? (
                         <button className="button-danger close-session-button" onClick={() => setConfirmClose(true)}>
@@ -1715,15 +2011,25 @@ export function AttendanceDashboard() {
                     <label className="history-search">
                       <Search size={15} />
                       <input
-                        value={search}
-                        onChange={(event) => setSearch(event.target.value)}
+                        value={historySearch}
+                        onChange={(event) => {
+                          setHistorySearch(event.target.value)
+                          setHistoryPage(1)
+                        }}
                         placeholder="Search sessions"
                         aria-label="Search sessions"
                       />
                     </label>
                     <label className="history-filter">
                       <Filter size={14} />
-                      <select value={historyFilter} onChange={(event) => setHistoryFilter(event.target.value)} aria-label="Filter history">
+                      <select
+                        value={historyFilter}
+                        onChange={(event) => {
+                          setHistoryFilter(event.target.value)
+                          setHistoryPage(1)
+                        }}
+                        aria-label="Filter history"
+                      >
                         <option>All sessions</option>
                         <option>This week</option>
                       </select>
@@ -1746,8 +2052,8 @@ export function AttendanceDashboard() {
                       </tr>
                     </thead>
                     <tbody>
-                      {visibleHistory.map((row) => {
-                        const total = row.total_eligible ?? row.present + row.absent
+                      {paginatedHistory.map((row) => {
+                        const total = getSessionTotal(row)
                         const pct = total > 0 ? Math.round((row.present / total) * 100) : 0
                         const subjectCode =
                           row.subject_id ?? assignmentsList.find((item) => item.assignment_id === row.assignment_id)?.subject_id
@@ -1807,14 +2113,51 @@ export function AttendanceDashboard() {
 
                 <div className="history-pagination">
                   <span>
-                    Showing <strong>{visibleHistory.length}</strong> of {historyList.length} sessions
+                    {visibleHistory.length === 0 ? (
+                      <>
+                        Showing <strong>0</strong> of {historyList.length} sessions
+                      </>
+                    ) : (
+                      <>
+                        Showing <strong>{historyStartIndex + 1}–{Math.min(historyStartIndex + HISTORY_PAGE_SIZE, visibleHistory.length)}</strong> of{" "}
+                        {visibleHistory.length} sessions
+                      </>
+                    )}
                   </span>
                   <div>
-                    <button className="pagination-button" aria-label="Previous page">
+                    <button
+                      type="button"
+                      className="pagination-button"
+                      aria-label="Previous page"
+                      disabled={currentHistoryPage <= 1}
+                      onClick={() => setHistoryPage((prev) => Math.max(1, prev - 1))}
+                    >
                       <ChevronLeft size={15} />
                     </button>
-                    <button className="pagination-current">1</button>
-                    <button className="pagination-button" aria-label="Next page">
+                    {historyPages.map((item, index) =>
+                      item === "ellipsis" ? (
+                        <span key={`ellipsis-${index}`} className="pagination-ellipsis">
+                          …
+                        </span>
+                      ) : (
+                        <button
+                          key={item}
+                          type="button"
+                          className={item === currentHistoryPage ? "pagination-current" : "pagination-button"}
+                          aria-current={item === currentHistoryPage ? "page" : undefined}
+                          onClick={() => setHistoryPage(item)}
+                        >
+                          {item}
+                        </button>
+                      ),
+                    )}
+                    <button
+                      type="button"
+                      className="pagination-button"
+                      aria-label="Next page"
+                      disabled={currentHistoryPage >= totalHistoryPages}
+                      onClick={() => setHistoryPage((prev) => Math.min(totalHistoryPages, prev + 1))}
+                    >
                       <ChevronRight size={15} />
                     </button>
                   </div>
@@ -1894,7 +2237,7 @@ export function AttendanceDashboard() {
       )}
 
       {drawer && (() => {
-        const drawerTotal = drawer.total_eligible ?? drawer.present + drawer.absent
+        const drawerTotal = getSessionTotal(drawer)
         const drawerPct = drawerTotal > 0 ? Math.round((drawer.present / drawerTotal) * 100) : 0
         return (
         <div
@@ -1963,7 +2306,7 @@ export function AttendanceDashboard() {
               <p className="drawer-summary">
                 {drawer.present} students attended out of {drawerTotal} enrolled.
               </p>
-              <button className="button-secondary drawer-export" onClick={exportCsv}>
+              <button className="button-secondary drawer-export" onClick={() => void exportSessionReport(drawer)}>
                 <Download size={15} />
                 Export session report
               </button>

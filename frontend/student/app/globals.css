@@ -23,7 +23,7 @@ body { min-height:100vh; margin:0; background:#EEEDFA; color:#18181b; font-famil
 button,input,select { font:inherit; }
 button { cursor:pointer; }
 button:focus-visible,input:focus-visible,select:focus-visible { outline:3px solid #9a95e4; outline-offset:2px; }
-.app-shell { position:relative; width:min(100%,430px); min-height:100vh; min-height:100svh; margin:0 auto; padding-bottom:85px; background:#EEEDFA; }
+.app-shell { position:relative; width:min(100%,430px); min-height:100vh; min-height:100svh; margin:0 auto; padding-bottom:calc(88px + env(safe-area-inset-bottom, 0px)); background:#EEEDFA; }
 .topbar { position:sticky; z-index:20; top:0; background:#fff; border-bottom:1.5px solid #18181b; }
 .topbar-inner { display:flex; align-items:center; justify-content:space-between; min-height:57px; padding:9px 16px; }
 .brand { display:flex; align-items:center; gap:8px; padding:0; border:0; color:#18181b; background:transparent; font-size:13px; font-weight:800; letter-spacing:-.35px; white-space:nowrap; }
@@ -79,6 +79,10 @@ h1,h2,h3,p { margin:0; }
 .section-heading h2 { font-size:14px; font-weight:900; letter-spacing:-.35px; text-decoration:underline; text-decoration-thickness:1px; text-underline-offset:4px; }
 .section-heading h2>span { color:#6762bd; }
 .small-action { display:flex; align-items:center; gap:2px; padding:4px 0 4px 5px; border:0; background:transparent; font-size:8px; font-weight:800; }
+.schedule-pills { display:flex; gap:6px; margin-bottom:10px; }
+.schedule-pills button { padding:6px 11px; border:1px solid #18181b; border-radius:99px; background:white; font-size:8px; font-weight:800; }
+.schedule-pills button.selected { background:#EEF1FF; box-shadow:2px 2px 0 #18181b; }
+.schedule-note { margin:0 0 9px; padding:7px 10px; border:1px dashed #18181b; border-radius:10px; background:#F3EEFF; color:#5145b9; font-size:8px; font-weight:750; }
 .schedule-list { overflow:hidden; border:1.5px solid #18181b; border-radius:17px; background:white; box-shadow:3px 3px 0 #18181b; }
 .schedule-row { display:flex; min-height:65px; align-items:center; gap:8px; padding:9px 9px; }.schedule-row+.schedule-row { border-top:1px solid #d7d5df; }
 .schedule-time { display:flex; width:34px; flex:0 0 34px; flex-direction:column; gap:3px; color:#393843; font-size:8px; font-weight:900; }.schedule-time span { color:#85828e; font-size:7px; font-weight:600; }.schedule-time.is-current { color:#574ed0; }

@@ -48,7 +48,7 @@ type View = "Home" | "Scan QR" | "History" | "Profile"
 
 const STORAGE_TOKEN_KEY = "sp_student_token"
 const STORAGE_DEMO_KEY = "sp_student_demo_mode"
-const DEFAULT_DEMO_MODE = process.env.NEXT_PUBLIC_DEMO_MODE !== "false"
+const DEFAULT_DEMO_MODE = process.env.NEXT_PUBLIC_DEMO_MODE === "true"
 
 const navigation: { label: View; icon: typeof Home }[] = [
   { label: "Home", icon: Home },
@@ -73,6 +73,42 @@ function getTodayLabel(): string {
       year: "numeric",
     })
     .toUpperCase()
+}
+
+function getTodayWeekdayName(): string {
+  return new Date().toLocaleDateString("en-US", { weekday: "long" })
+}
+
+function isSubjectToday(classDay: string | undefined, todayWeekday: string): boolean {
+  const normalized = (classDay ?? "").trim().toLowerCase()
+  if (!normalized) return false
+  const todayLower = todayWeekday.toLowerCase()
+  return normalized === "today" || normalized === todayLower || normalized === todayLower.slice(0, 3)
+}
+
+function parseTimeToMinutes(value: string): number | null {
+  const match = /^\s*(\d{1,2}):(\d{2})(?:\s*(AM|PM))?\s*$/i.exec(value)
+  if (!match) return null
+  let hours = Number(match[1])
+  const minutes = Number(match[2])
+  const meridiem = match[3]?.toUpperCase()
+  if (Number.isNaN(hours) || Number.isNaN(minutes) || minutes < 0 || minutes > 59) return null
+  if (meridiem) {
+    if (hours < 1 || hours > 12) return null
+    if (meridiem === "AM" && hours === 12) hours = 0
+    else if (meridiem === "PM" && hours !== 12) hours += 12
+  } else if (hours < 0 || hours > 23) {
+    return null
+  }
+  return hours * 60 + minutes
+}
+
+function isSubjectCurrentNow(subject: SubjectItem, todayWeekday: string, nowMinutes: number): boolean {
+  if (!isSubjectToday(subject.class_day, todayWeekday)) return false
+  const start = parseTimeToMinutes(subject.start_time)
+  const end = parseTimeToMinutes(subject.end_time)
+  if (start === null || end === null) return false
+  return nowMinutes >= start && nowMinutes < end
 }
 
 function getGreeting(): string {
@@ -222,12 +258,20 @@ function LoginScreen({
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState("")
 
+  function handleDemoToggle(checked: boolean) {
+    setDemoMode(checked)
+    if (checked) {
+      if (!enrollment.trim()) setEnrollment("TEST001")
+      if (!password) setPassword("student123")
+    }
+  }
+
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     setSubmitting(true)
     setError("")
     try {
-      await onLogin(enrollment.trim(), password, demoMode)
+      await onLogin(enrollment.trim() || (demoMode ? "TEST001" : ""), password, demoMode)
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "Unable to sign in")
     } finally {
@@ -297,7 +341,7 @@ function LoginScreen({
           value={enrollment}
           onChange={(event) => setEnrollment(event.target.value)}
           placeholder="e.g. TEST001"
-          required
+          required={!demoMode}
         />
         <label className="field-label password-label" htmlFor="password">
           PASSWORD <span>REQUIRED</span>
@@ -310,7 +354,7 @@ function LoginScreen({
           value={password}
           onChange={(event) => setPassword(event.target.value)}
           placeholder="Enter your password"
-          required
+          required={!demoMode}
         />
         <label className="demo-toggle">
           <span className="toggle-copy">
@@ -320,7 +364,7 @@ function LoginScreen({
           <input
             type="checkbox"
             checked={demoMode}
-            onChange={(event) => setDemoMode(event.target.checked)}
+            onChange={(event) => handleDemoToggle(event.target.checked)}
             aria-label="Demo Mode (No Backend)"
           />
           <span className="toggle-ui" />
@@ -355,7 +399,29 @@ function HomeDashboard({
   onNavigate: (view: View) => void
 }) {
   const [reminderVisible, setReminderVisible] = useState(true)
+  const [scheduleFilter, setScheduleFilter] = useState<"auto" | "today" | "all">("auto")
+  const [nowMinutes, setNowMinutes] = useState(() => {
+    const now = new Date()
+    return now.getHours() * 60 + now.getMinutes()
+  })
   const { student, active_session: activeSession, subjects } = dashboard
+  const todayWeekday = getTodayWeekdayName()
+  const todaySubjects = useMemo(
+    () => subjects.filter((subject) => isSubjectToday(subject.class_day, todayWeekday)),
+    [subjects, todayWeekday]
+  )
+  const hasClassesToday = todaySubjects.length > 0
+  const activeScheduleTab: "today" | "all" =
+    scheduleFilter === "auto" ? (hasClassesToday ? "today" : "all") : scheduleFilter
+  const displayedSubjects = activeScheduleTab === "today" ? todaySubjects : subjects
+
+  useEffect(() => {
+    const intervalId = window.setInterval(() => {
+      const now = new Date()
+      setNowMinutes(now.getHours() * 60 + now.getMinutes())
+    }, 60_000)
+    return () => window.clearInterval(intervalId)
+  }, [])
   const overallPct = Math.min(100, Math.max(0, dashboard.overall_percentage))
   const attended = dashboard.total_attended
   const total = dashboard.total_classes
@@ -538,16 +604,41 @@ function HomeDashboard({
       <section className="schedule-section">
         <SectionHeading
           number="01"
-          title="Today's Schedule"
+          title={activeScheduleTab === "today" ? "Today's Schedule" : "All Subjects"}
           trailing={
             <button className="small-action" onClick={() => onNavigate("History")}>
               History <ChevronRight size={13} />
             </button>
           }
         />
-        {subjects.length > 0 ? (
+        <div className="schedule-pills" role="tablist" aria-label="Schedule filter">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeScheduleTab === "today"}
+            className={activeScheduleTab === "today" ? "selected" : ""}
+            onClick={() => setScheduleFilter("today")}
+          >
+            Today
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeScheduleTab === "all"}
+            className={activeScheduleTab === "all" ? "selected" : ""}
+            onClick={() => setScheduleFilter("all")}
+          >
+            All Subjects
+          </button>
+        </div>
+        {activeScheduleTab === "all" && !hasClassesToday && subjects.length > 0 && (
+          <p className="schedule-note">
+            No classes scheduled for {todayWeekday} — showing all subjects.
+          </p>
+        )}
+        {displayedSubjects.length > 0 ? (
           <div className="schedule-list">
-            {subjects.map((subject, index) => {
+            {displayedSubjects.map((subject, index) => {
               const pct =
                 typeof subject.percentage === "number"
                   ? Math.round(subject.percentage)
@@ -555,20 +646,26 @@ function HomeDashboard({
                     ? Math.round((subject.attended / subject.total) * 100)
                     : 0
               const rowStatus = subject.status ?? (subject.total === 0 ? "PENDING" : undefined)
+              const isCurrent = isSubjectCurrentNow(subject, todayWeekday, nowMinutes)
 
               return (
                 <article className="schedule-row" key={`${subject.subject_id}-${subject.start_time}-${index}`}>
-                  <div className={`schedule-time ${index === 0 ? "is-current" : ""}`}>
+                  <div className={`schedule-time ${isCurrent ? "is-current" : ""}`}>
                     {subject.start_time}
                     <span>{subject.end_time}</span>
                   </div>
-                  <div className={`schedule-rail ${index === 0 ? "is-current" : ""}`} />
+                  <div className={`schedule-rail ${isCurrent ? "is-current" : ""}`} />
                   <div className="schedule-subject">
                     <div className="schedule-code-line">
                       <span className="subject-code">{subject.subject_id}</span>
                       <span className="room-label">
                         <MapPin size={11} /> {subject.room_no}
                       </span>
+                      {activeScheduleTab === "all" &&
+                        subject.class_day &&
+                        subject.class_day.toLowerCase() !== "today" && (
+                          <span className="room-label">· {subject.class_day}</span>
+                        )}
                     </div>
                     <strong>{subject.subject_name}</strong>
                     <small>
@@ -592,7 +689,11 @@ function HomeDashboard({
             })}
           </div>
         ) : (
-          <p className="empty-state">No classes scheduled right now.</p>
+          <p className="empty-state">
+            {activeScheduleTab === "today"
+              ? `No classes scheduled for ${todayWeekday}.`
+              : "No classes scheduled right now."}
+          </p>
         )}
       </section>
 
@@ -652,6 +753,7 @@ function Scanner({
   const mountedRef = useRef(true)
   const requestIdRef = useRef(0)
   const flashTimeoutRef = useRef<number | null>(null)
+  const lastScanAtRef = useRef(0)
   const proximityRef = useRef(proximity)
   const biometricRef = useRef(biometric)
 
@@ -689,10 +791,12 @@ function Scanner({
       const trimmed = rawToken.trim()
       if (!trimmed) return
       if (!proximityRef.current) {
+        setScanNotice("")
         setError("BLE classroom proximity is required before submitting.")
         return
       }
       if (!biometricRef.current) {
+        setScanNotice("")
         setError("Biometric confirmation is required before submitting.")
         return
       }
@@ -702,6 +806,7 @@ function Scanner({
       try {
         const response = await markAttendance(trimmed, accessToken, demoMode)
         if (!mountedRef.current) return
+        setScanNotice("")
         setResult(response)
         if (response.status === 200) {
           await onAttendanceMarked()
@@ -712,6 +817,7 @@ function Scanner({
           onSessionExpired()
           return
         }
+        setScanNotice("")
         setError(caught instanceof Error ? caught.message : "Unable to mark attendance")
       } finally {
         if (mountedRef.current) {
@@ -787,6 +893,7 @@ function Scanner({
 
       setCameraActive(true)
       setCameraStatus("scanning")
+      lastScanAtRef.current = 0
 
       const scanFrame = () => {
         if (!mountedRef.current || requestId !== requestIdRef.current) {
@@ -799,20 +906,26 @@ function Scanner({
           return
         }
 
+        const now = performance.now()
         if (
+          now - lastScanAtRef.current >= 150 &&
           activeVideo.readyState >= activeVideo.HAVE_ENOUGH_DATA &&
           activeVideo.videoWidth > 0 &&
           activeVideo.videoHeight > 0
         ) {
-          const width = activeVideo.videoWidth
-          const height = activeVideo.videoHeight
+          lastScanAtRef.current = now
+          const srcWidth = activeVideo.videoWidth
+          const srcHeight = activeVideo.videoHeight
+          const scale = srcWidth > 640 ? 640 / srcWidth : 1
+          const width = Math.max(1, Math.round(srcWidth * scale))
+          const height = Math.max(1, Math.round(srcHeight * scale))
           if (canvas.width !== width) canvas.width = width
           if (canvas.height !== height) canvas.height = height
           const ctx = canvas.getContext("2d", { willReadFrequently: true })
           if (ctx) {
             ctx.drawImage(activeVideo, 0, 0, width, height)
             const imageData = ctx.getImageData(0, 0, width, height)
-            const code = jsQR(imageData.data, width, height, { inversionAttempts: "dontInvert" })
+            const code = jsQR(imageData.data, width, height, { inversionAttempts: "attemptBoth" })
             const decoded = code?.data.trim()
             if (decoded) {
               setToken(decoded)

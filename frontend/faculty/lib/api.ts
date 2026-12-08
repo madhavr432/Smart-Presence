@@ -98,7 +98,7 @@ export const mockHistory: SessionRecord[] = [
   { session_id: 2384, assignment_id: 4, subject_id: "CS102", session_token: "DEMO-SESSION-004", session_date: "2026-06-15", started_at: "14:04", closed_at: "14:57", status: "CLOSED", subject_name: "Database Management Systems", branch_section: "CSE - A", lab_batch: null, present: 33, absent: 3 },
 ]
 
-export const isDemoMode = process.env.NEXT_PUBLIC_DEMO_MODE !== "false"
+export const isDemoMode = process.env.NEXT_PUBLIC_DEMO_MODE === "true"
 const apiBase = (process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://127.0.0.1:8000").replace(/\/+$/, "")
 
 let accessToken: string | null = null
@@ -303,6 +303,44 @@ export async function closeSession(token: string, demoMode = isDemoMode) {
   return request<{ message: string }>(
     `/attendance/session/close?token=${encodeURIComponent(token)}`,
     { method: "POST" },
+  )
+}
+
+export type OverrideAttendanceResult = {
+  message?: string
+  enrollment_no?: string
+  status?: AttendanceStatus
+  marked_at?: string | null
+}
+
+/**
+ * Manually overrides a student's attendance status for an active or closed session.
+ */
+export async function overrideStudentAttendance(
+  token: string,
+  enrollmentNo: string,
+  status: AttendanceStatus,
+  demoMode = isDemoMode,
+): Promise<OverrideAttendanceResult> {
+  if (demoMode) {
+    const now = new Date()
+    const hhmm = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`
+    return {
+      message: `Marked ${enrollmentNo} as ${status}`,
+      enrollment_no: enrollmentNo,
+      status,
+      marked_at: hhmm,
+    }
+  }
+  return request<OverrideAttendanceResult>(
+    `/attendance/session/${encodeURIComponent(token)}/override`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        enrollment_no: enrollmentNo,
+        status,
+      }),
+    },
   )
 }
 

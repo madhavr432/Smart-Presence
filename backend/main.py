@@ -3,7 +3,8 @@ import io
 import os
 from pathlib import Path
 import secrets
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import bcrypt
 from dotenv import load_dotenv
@@ -68,6 +69,25 @@ class LoginRequest(BaseModel):
     ]
     login_id: Annotated[str, Field(..., description="Enter your login id")]
     password: Annotated[str, Field(..., description="Enter the password")]
+
+
+class OverrideAttendanceRequest(BaseModel):
+    """Request payload for manual faculty attendance override."""
+
+    enrollment_no: Annotated[
+        str, Field(..., min_length=1, description="Student enrollment number")
+    ]
+    status: Literal["PRESENT", "ABSENT"]
+
+
+def _now_in_app_tz() -> datetime.datetime:
+    """Return the current datetime in the configured classroom timezone."""
+    tz_name = (os.getenv("APP_TIMEZONE") or "Asia/Kolkata").strip() or "Asia/Kolkata"
+    try:
+        tz = ZoneInfo(tz_name)
+    except ZoneInfoNotFoundError:
+        tz = datetime.timezone.utc
+    return datetime.datetime.now(tz)
 
 
 def _format_hhmm(value: datetime.time | None) -> str | None:
@@ -408,7 +428,7 @@ def start_session(
                 detail="An OPEN session already exists for this assignment",
             )
 
-        current = datetime.datetime.now()
+        current = _now_in_app_tz()
         token = secrets.token_urlsafe(10)
         session_date = current.date()
         started_at = current.time()
@@ -519,7 +539,7 @@ def close_session(
                 status_code=403, detail="not allowed to perform this action"
             )
 
-        closed_at = datetime.datetime.now().time()
+        closed_at = _now_in_app_tz().time()
         cursor.execute(
             """
             INSERT INTO attendance (session_id, enrollment_no, status, marked_at)
@@ -567,7 +587,6 @@ def list_attendance_sessions(
     payload: dict[str, Any] = Depends(require_faculty),
     db: psycopg.Connection = Depends(get_db),
 ) -> dict[str, list[dict[str, Any]]]:
-    
     status_filter = status.strip().upper() if status and status.strip() else None
     cursor = db.cursor()
     try:
@@ -725,6 +744,87 @@ def get_session_roster(
         cursor.close()
 
 
+@app.post("/attendance/session/{token}/override")
+def override_session_attendance(
+    token: str,
+    request: OverrideAttendanceRequest,
+    payload: dict[str, Any] = Depends(require_faculty),
+    db: psycopg.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    """Allow the session owner faculty to manually set a student's attendance status."""
+    enrollment_no = request.enrollment_no.strip()
+    if not enrollment_no:
+        raise HTTPException(status_code=404, detail="Student not found")
+
+    cursor = db.cursor()
+    try:
+        cursor.execute(
+            """
+            SELECT s.session_id, ta.faculty_id, ta.class_id, ta.lab_batch
+            FROM attendance_session s
+            JOIN teaching_assignment ta ON ta.assignment_id = s.assignment_id
+            WHERE s.session_token = %s
+            FOR UPDATE OF s;
+            """,
+            (token,),
+        )
+        session_row = cursor.fetchone()
+        if session_row is None:
+            raise HTTPException(status_code=404, detail="Session not found")
+
+        session_id, faculty_id, req_class_id, req_lab_batch = session_row
+        if faculty_id != payload["faculty_id"]:
+            raise HTTPException(
+                status_code=403, detail="not allowed to perform this action"
+            )
+
+        cursor.execute(
+            """
+            SELECT enrollment_no, class_id, lab_batch
+            FROM students
+            WHERE enrollment_no = %s;
+            """,
+            (enrollment_no,),
+        )
+        student_row = cursor.fetchone()
+        if student_row is None:
+            raise HTTPException(status_code=404, detail="Student not found")
+
+        student_enrollment_no, student_class_id, student_lab_batch = student_row
+        eligible = student_class_id == req_class_id and (
+            req_lab_batch is None or student_lab_batch == req_lab_batch
+        )
+        if not eligible:
+            raise HTTPException(
+                status_code=403,
+                detail="Student is not eligible for this session",
+            )
+
+        marked_time = _now_in_app_tz().time()
+        cursor.execute(
+            """
+            INSERT INTO attendance (session_id, enrollment_no, status, marked_at)
+            VALUES (%s, %s, %s, %s)
+            ON CONFLICT (session_id, enrollment_no)
+            DO UPDATE SET status = EXCLUDED.status, marked_at = EXCLUDED.marked_at;
+            """,
+            (session_id, student_enrollment_no, request.status, marked_time),
+        )
+        db.commit()
+
+        return {
+            "message": "Attendance updated",
+            "enrollment_no": student_enrollment_no,
+            "status": request.status,
+            "marked_at": _format_hhmm(marked_time),
+        }
+    except Error:
+        db.rollback()
+        raise
+    finally:
+        cursor.close()
+
+
 @app.post("/student/attendance/mark")
 def attendance_mark(
     token: str,
@@ -790,7 +890,7 @@ def attendance_mark(
                 detail="Class / Lab Batch mismatch — you are not eligible for this session",
             )
 
-        marked_time = datetime.datetime.now().time()
+        marked_time = _now_in_app_tz().time()
         cursor.execute(
             """
             INSERT INTO attendance (session_id, enrollment_no, status, marked_at)
