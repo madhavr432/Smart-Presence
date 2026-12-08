@@ -5,3 +5,4 @@ python-jose==3.5.0
 qrcode[pil]==8.2
 bcrypt==5.0.0
 python-dotenv==1.2.4
+webauthn==3.0.1

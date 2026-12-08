@@ -471,5 +471,27 @@ ALTER TABLE ONLY public.teaching_assignment
 -- PostgreSQL database dump complete
 --
 
+CREATE TABLE IF NOT EXISTS public.student_passkeys (
+    passkey_id SERIAL PRIMARY KEY,
+    enrollment_no character varying(20) NOT NULL REFERENCES public.students(enrollment_no) ON DELETE CASCADE,
+    credential_id text NOT NULL UNIQUE,
+    public_key bytea NOT NULL,
+    sign_count integer NOT NULL DEFAULT 0,
+    rp_id character varying(255) NOT NULL,
+    device_label character varying(100),
+    created_at timestamptz NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS public.webauthn_challenges (
+    challenge_id SERIAL PRIMARY KEY,
+    enrollment_no character varying(20) NOT NULL REFERENCES public.students(enrollment_no) ON DELETE CASCADE,
+    purpose character varying(20) NOT NULL,
+    challenge bytea NOT NULL,
+    rp_id character varying(255) NOT NULL,
+    origin character varying(255) NOT NULL,
+    expires_at timestamptz NOT NULL,
+    used boolean NOT NULL DEFAULT FALSE
+);
+
 \unrestrict u92HazasxOpXMg7ZAsHSY5TnHThxDlngNTs26INpKzqBXd6wjnu5U1Aim0oQur7
 

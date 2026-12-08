@@ -24,21 +24,28 @@ import {
   ScanLine,
   ShieldCheck,
   Sparkles,
+  Trash2,
   UserRound,
   X,
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import {
   ApiError,
+  enrollBiometricPasskey,
   fetchStudentDashboard,
   isAuthError,
+  isPlatformBiometricAvailable,
   login,
   markAttendance,
+  removeBiometricPasskey,
+  requestBiometricAssertion,
   verifyToken,
   type AttendanceStatus,
+  type BiometricProof,
   type HistoryItem,
   type MarkResponse,
   type StudentDashboardData,
+  type StudentPasskey,
   type StudentProfile,
   type SubjectItem,
   type SubjectStatus,
@@ -725,17 +732,25 @@ function HomeDashboard({
 function Scanner({
   accessToken,
   demoMode,
+  biometricEnrolled,
+  onPasskeyChanged,
   onAttendanceMarked,
   onSessionExpired,
 }: {
   accessToken: string
   demoMode: boolean
+  biometricEnrolled: boolean
+  onPasskeyChanged: () => Promise<void>
   onAttendanceMarked: () => Promise<void>
   onSessionExpired: () => void
 }) {
   const [token, setToken] = useState(demoMode ? "DEMO-SESSION-001" : "")
   const [proximity, setProximity] = useState(true)
   const [biometric, setBiometric] = useState(false)
+  const [biometricProof, setBiometricProof] = useState<BiometricProof | null>(null)
+  const [biometricBusy, setBiometricBusy] = useState<"enrolling" | "verifying" | null>(null)
+  const [biometricNotice, setBiometricNotice] = useState("")
+  const [platformBiometricReady, setPlatformBiometricReady] = useState<boolean | null>(null)
   const [loading, setLoading] = useState(false)
   const [result, setResult] = useState<MarkResponse | null>(null)
   const [error, setError] = useState("")
@@ -756,6 +771,7 @@ function Scanner({
   const lastScanAtRef = useRef(0)
   const proximityRef = useRef(proximity)
   const biometricRef = useRef(biometric)
+  const biometricProofRef = useRef<BiometricProof | null>(biometricProof)
 
   useEffect(() => {
     proximityRef.current = proximity
@@ -765,7 +781,32 @@ function Scanner({
     biometricRef.current = biometric
   }, [biometric])
 
-  const readyToSubmit = Boolean(token.trim()) && proximity && biometric
+  useEffect(() => {
+    biometricProofRef.current = biometricProof
+  }, [biometricProof])
+
+  useEffect(() => {
+    if (demoMode) return
+    let active = true
+    void isPlatformBiometricAvailable().then((available) => {
+      if (active && mountedRef.current) {
+        setPlatformBiometricReady(available)
+      }
+    })
+    return () => {
+      active = false
+    }
+  }, [demoMode])
+
+  const clearBiometricProof = useCallback(() => {
+    biometricRef.current = false
+    biometricProofRef.current = null
+    setBiometric(false)
+    setBiometricProof(null)
+  }, [])
+
+  const readyToSubmit =
+    Boolean(token.trim()) && proximity && biometric && (demoMode || Boolean(biometricProof))
 
   const stopCamera = useCallback((nextStatus: "idle" | "error" = "idle") => {
     requestIdRef.current += 1
@@ -795,7 +836,7 @@ function Scanner({
         setError("BLE classroom proximity is required before submitting.")
         return
       }
-      if (!biometricRef.current) {
+      if (!biometricRef.current || (!demoMode && !biometricProofRef.current)) {
         setScanNotice("")
         setError("Biometric confirmation is required before submitting.")
         return
@@ -803,13 +844,30 @@ function Scanner({
       setLoading(true)
       setResult(null)
       setError("")
+      setBiometricNotice("")
       try {
-        const response = await markAttendance(trimmed, accessToken, demoMode)
+        const response = await markAttendance(
+          trimmed,
+          accessToken,
+          demoMode,
+          biometricProofRef.current ?? undefined
+        )
         if (!mountedRef.current) return
         setScanNotice("")
         setResult(response)
         if (response.status === 200) {
+          clearBiometricProof()
           await onAttendanceMarked()
+        } else if (response.status === 409) {
+          clearBiometricProof()
+        } else if (
+          response.status === 403 &&
+          (!demoMode || /biometric|fingerprint|enroll|passkey|challenge/i.test(response.message))
+        ) {
+          clearBiometricProof()
+          if (!demoMode && /enroll/i.test(response.message)) {
+            await onPasskeyChanged()
+          }
         }
       } catch (caught) {
         if (!mountedRef.current) return
@@ -825,7 +883,14 @@ function Scanner({
         }
       }
     },
-    [accessToken, demoMode, onAttendanceMarked, onSessionExpired]
+    [
+      accessToken,
+      clearBiometricProof,
+      demoMode,
+      onAttendanceMarked,
+      onPasskeyChanged,
+      onSessionExpired,
+    ]
   )
 
   const startCamera = useCallback(async () => {
@@ -1011,13 +1076,64 @@ function Scanner({
     })
   }
 
-  function toggleBiometric() {
-    setBiometric((prev) => {
-      const next = !prev
-      biometricRef.current = next
-      if (next) setError("")
-      return next
-    })
+  async function handleEnrollFingerprint() {
+    if (biometricBusy || loading) return
+    setBiometricBusy("enrolling")
+    setError("")
+    setBiometricNotice("")
+    try {
+      const res = await enrollBiometricPasskey(accessToken, demoMode)
+      if (!mountedRef.current) return
+      await onPasskeyChanged()
+      if (!mountedRef.current) return
+      setBiometricNotice(
+        res.device_label
+          ? `Fingerprint enrolled (${res.device_label}). Tap Confirm with biometrics to verify.`
+          : "Device fingerprint enrolled. Tap Confirm with biometrics to verify."
+      )
+    } catch (caught) {
+      if (!mountedRef.current) return
+      if (caught instanceof ApiError && caught.status === 401) {
+        onSessionExpired()
+        return
+      }
+      setError(caught instanceof Error ? caught.message : "Unable to enroll device fingerprint.")
+    } finally {
+      if (mountedRef.current) {
+        setBiometricBusy(null)
+      }
+    }
+  }
+
+  async function handleConfirmBiometric() {
+    if (biometricBusy || loading) return
+    if (!demoMode && !biometricEnrolled) {
+      await handleEnrollFingerprint()
+      return
+    }
+    setBiometricBusy("verifying")
+    setError("")
+    setBiometricNotice("")
+    try {
+      const proof = await requestBiometricAssertion(accessToken, demoMode)
+      if (!mountedRef.current) return
+      biometricProofRef.current = proof
+      biometricRef.current = true
+      setBiometricProof(proof)
+      setBiometric(true)
+    } catch (caught) {
+      if (!mountedRef.current) return
+      if (caught instanceof ApiError && caught.status === 401) {
+        onSessionExpired()
+        return
+      }
+      clearBiometricProof()
+      setError(caught instanceof Error ? caught.message : "Biometric confirmation failed.")
+    } finally {
+      if (mountedRef.current) {
+        setBiometricBusy(null)
+      }
+    }
   }
 
   async function submit() {
@@ -1154,6 +1270,46 @@ function Scanner({
         </button>
       </form>
 
+      {!demoMode && !biometricEnrolled && (
+        <section className="enroll-banner" aria-label="Device fingerprint enrollment">
+          <div className="enroll-banner-head">
+            <span className="enroll-banner-icon">
+              <Fingerprint size={17} />
+            </span>
+            <div className="enroll-banner-copy">
+              <strong>Enroll Device Fingerprint</strong>
+              <small>
+                Register your phone&apos;s fingerprint or Face ID once before marking attendance.
+              </small>
+            </div>
+          </div>
+          {platformBiometricReady === false && (
+            <small className="enroll-banner-hint">
+              Requires HTTPS (or localhost) and a screen lock / biometric sensor enabled on this device.
+            </small>
+          )}
+          <button
+            type="button"
+            className="enroll-banner-btn"
+            onClick={() => {
+              void handleEnrollFingerprint()
+            }}
+            disabled={biometricBusy !== null || loading}
+          >
+            <Fingerprint size={15} />
+            {biometricBusy === "enrolling" ? "Enrolling fingerprint…" : "Enroll Device Fingerprint"}
+            <ChevronRight size={14} />
+          </button>
+        </section>
+      )}
+
+      {biometricNotice && (
+        <div className="scan-notice" role="status">
+          <Check size={15} />
+          <span>{biometricNotice}</span>
+        </div>
+      )}
+
       <section className="device-checks">
         <h3>
           Device readiness <span>{demoMode ? "DEMO" : "DEVICE"}</span>
@@ -1170,23 +1326,61 @@ function Scanner({
             {proximity ? "Ready" : "Out of range"}
           </span>
         </button>
-        <button className="device-row" type="button" onClick={toggleBiometric}>
-          <span className={`device-icon ${biometric ? "ready" : "pending"}`}>
+        <button
+          className="device-row"
+          type="button"
+          onClick={() => {
+            void handleConfirmBiometric()
+          }}
+          disabled={biometricBusy !== null || loading}
+        >
+          <span
+            className={`device-icon ${
+              biometric ? "ready" : !demoMode && !biometricEnrolled ? "not-ready" : "pending"
+            }`}
+          >
             {biometric ? <Check size={15} /> : <Fingerprint size={15} />}
           </span>
           <span>
             <strong>Biometric Confirmation</strong>
-            <small>{biometric ? "Identity confirmed" : "Required before submit"}</small>
+            <small>
+              {biometricBusy === "enrolling"
+                ? "Waiting for fingerprint enrollment…"
+                : biometricBusy === "verifying"
+                  ? "Waiting for OS fingerprint prompt…"
+                  : biometric
+                    ? "Fingerprint verified for this check-in"
+                    : !demoMode && !biometricEnrolled
+                      ? "Enroll your device fingerprint first"
+                      : "Required before submit"}
+            </small>
           </span>
-          <span className={`device-pill ${biometric ? "ready" : "pending"}`}>
-            {biometric ? "Confirmed" : "Confirm"}
+          <span
+            className={`device-pill ${
+              biometric ? "ready" : !demoMode && !biometricEnrolled ? "not-ready" : "pending"
+            }`}
+          >
+            {biometric ? "Confirmed" : !demoMode && !biometricEnrolled ? "Enroll" : "Confirm"}
           </span>
         </button>
       </section>
 
-      <button className="biometric-action" type="button" onClick={toggleBiometric}>
+      <button
+        className={`biometric-action${biometric ? " confirmed" : ""}`}
+        type="button"
+        onClick={() => {
+          void handleConfirmBiometric()
+        }}
+        disabled={biometricBusy !== null || loading || (!demoMode && !biometricEnrolled)}
+      >
         <Fingerprint size={17} />
-        {biometric ? "Biometric confirmed" : "Confirm with biometrics"}
+        {biometricBusy === "verifying"
+          ? "Confirming with biometrics…"
+          : biometric
+            ? "Biometric confirmed"
+            : !demoMode && !biometricEnrolled
+              ? "Enroll fingerprint above to confirm"
+              : "Confirm with biometrics"}
         <ChevronRight size={15} />
       </button>
 
@@ -1354,9 +1548,67 @@ function History({ subjects, history }: { subjects: SubjectItem[]; history: Hist
   )
 }
 
-function Profile({ student, onSignOut }: { student: StudentProfile; onSignOut: () => void }) {
-  const [biometricLock, setBiometricLock] = useState(true)
+function Profile({
+  student,
+  accessToken,
+  demoMode,
+  onPasskeyChanged,
+  onSessionExpired,
+  onSignOut,
+}: {
+  student: StudentProfile
+  accessToken: string
+  demoMode: boolean
+  onPasskeyChanged: () => Promise<void>
+  onSessionExpired: () => void
+  onSignOut: () => void
+}) {
+  const [busy, setBusy] = useState<"enroll" | number | null>(null)
+  const [notice, setNotice] = useState("")
+  const [error, setError] = useState("")
   const classLabel = [student.branch, student.section].filter(Boolean).join("-")
+  const passkeys: StudentPasskey[] = student.passkeys ?? []
+  const biometricEnrolled = Boolean(student.biometric_enrolled || passkeys.length > 0)
+
+  async function handleEnroll() {
+    if (busy !== null) return
+    setBusy("enroll")
+    setNotice("")
+    setError("")
+    try {
+      const response = await enrollBiometricPasskey(accessToken, demoMode)
+      await onPasskeyChanged()
+      setNotice(response.message || "Biometric fingerprint enrolled.")
+    } catch (caught) {
+      if (caught instanceof ApiError && caught.status === 401) {
+        onSessionExpired()
+        return
+      }
+      setError(caught instanceof Error ? caught.message : "Unable to enroll device fingerprint.")
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  async function handleRemove(passkeyId: number) {
+    if (busy !== null) return
+    setBusy(passkeyId)
+    setNotice("")
+    setError("")
+    try {
+      const response = await removeBiometricPasskey(passkeyId, accessToken, demoMode)
+      await onPasskeyChanged()
+      setNotice(response.message || "Biometric passkey removed.")
+    } catch (caught) {
+      if (caught instanceof ApiError && caught.status === 401) {
+        onSessionExpired()
+        return
+      }
+      setError(caught instanceof Error ? caught.message : "Unable to remove biometric passkey.")
+    } finally {
+      setBusy(null)
+    }
+  }
 
   return (
     <div className="page-view">
@@ -1403,24 +1655,82 @@ function Profile({ student, onSignOut }: { student: StudentProfile; onSignOut: (
           )}
         </div>
       </section>
-      <section className="profile-settings">
-        <div className="profile-setting-icon">
-          <Fingerprint size={18} />
+      <section className="passkey-card" aria-label="Device fingerprint passkeys">
+        <div className="passkey-head">
+          <div className="profile-setting-icon">
+            <Fingerprint size={18} />
+          </div>
+          <div className="profile-setting-copy">
+            <strong>Device Fingerprint Passkey</strong>
+            <small>Confirm identity via WebAuthn biometrics</small>
+          </div>
+          <span className={`device-pill ${biometricEnrolled ? "ready" : "pending"}`}>
+            {biometricEnrolled ? "Enrolled" : "Not enrolled"}
+          </span>
         </div>
-        <div className="profile-setting-copy">
-          <strong>Biometric lock</strong>
-          <small>Confirm identity before attendance</small>
-        </div>
+
+        {passkeys.length > 0 ? (
+          <ul className="passkey-list">
+            {passkeys.map((passkey) => (
+              <li className="passkey-item" key={passkey.passkey_id}>
+                <div className="passkey-item-info">
+                  <strong>{passkey.device_label || "Registered Device"}</strong>
+                  <small>
+                    {passkey.created_at ? `Added ${passkey.created_at}` : "Active passkey"}
+                    {passkey.rp_id ? ` · ${passkey.rp_id}` : ""}
+                  </small>
+                </div>
+                <button
+                  type="button"
+                  className="passkey-remove-btn"
+                  onClick={() => {
+                    void handleRemove(passkey.passkey_id)
+                  }}
+                  disabled={busy !== null}
+                  aria-label={`Remove ${passkey.device_label || "device"} passkey`}
+                >
+                  <Trash2 size={12} />
+                  {busy === passkey.passkey_id ? "Removing…" : "Remove"}
+                </button>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="passkey-empty">
+            {biometricEnrolled
+              ? "A biometric passkey is enrolled on your student account."
+              : "No fingerprint enrolled yet. Enroll this device to confirm classroom check-ins."}
+          </p>
+        )}
+
         <button
           type="button"
-          className={`switch ${biometricLock ? "on" : ""}`}
-          role="switch"
-          aria-checked={biometricLock}
-          aria-label="Biometric lock"
-          onClick={() => setBiometricLock(!biometricLock)}
+          className="passkey-enroll-btn"
+          onClick={() => {
+            void handleEnroll()
+          }}
+          disabled={busy !== null}
         >
-          <span />
+          <Fingerprint size={15} />
+          {busy === "enroll"
+            ? "Enrolling fingerprint…"
+            : biometricEnrolled
+              ? "Add Another Fingerprint"
+              : "Enroll Fingerprint"}
         </button>
+
+        {notice && (
+          <p className="passkey-feedback success" role="status">
+            <Check size={13} />
+            <span>{notice}</span>
+          </p>
+        )}
+        {error && (
+          <p className="passkey-feedback error" role="alert">
+            <X size={13} />
+            <span>{error}</span>
+          </p>
+        )}
       </section>
       <button type="button" className="signout-button" onClick={onSignOut}>
         <ArrowDown size={16} /> Sign out
@@ -1574,6 +1884,10 @@ export function AttendanceApp() {
               <Scanner
                 accessToken={accessToken}
                 demoMode={demoMode}
+                biometricEnrolled={Boolean(dashboard.student.biometric_enrolled)}
+                onPasskeyChanged={async () => {
+                  await refreshDashboard(accessToken, demoMode)
+                }}
                 onAttendanceMarked={async () => {
                   await refreshDashboard(accessToken, demoMode)
                 }}
@@ -1583,7 +1897,18 @@ export function AttendanceApp() {
             {activeView === "History" && (
               <History subjects={dashboard.subjects} history={dashboard.history} />
             )}
-            {activeView === "Profile" && <Profile student={dashboard.student} onSignOut={signOut} />}
+            {activeView === "Profile" && (
+              <Profile
+                student={dashboard.student}
+                accessToken={accessToken}
+                demoMode={demoMode}
+                onPasskeyChanged={async () => {
+                  await refreshDashboard(accessToken, demoMode)
+                }}
+                onSessionExpired={handleSessionExpired}
+                onSignOut={signOut}
+              />
+            )}
           </main>
           <nav className="bottom-nav" aria-label="Primary navigation">
             {navigation.map(({ label, icon: Icon }) => (

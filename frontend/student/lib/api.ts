@@ -1,3 +1,17 @@
+import {
+  browserSupportsWebAuthn,
+  platformAuthenticatorIsAvailable,
+  startAuthentication,
+  startRegistration,
+  WebAuthnError,
+} from "@simplewebauthn/browser"
+import type {
+  AuthenticationResponseJSON,
+  PublicKeyCredentialCreationOptionsJSON,
+  PublicKeyCredentialRequestOptionsJSON,
+  RegistrationResponseJSON,
+} from "@simplewebauthn/browser"
+
 export type AttendanceStatus = "PRESENT" | "ABSENT"
 export type SubjectStatus = AttendanceStatus | "PENDING"
 
@@ -15,6 +29,13 @@ export function isAuthError(error: unknown): boolean {
   return error instanceof ApiError && (error.status === 401 || error.status === 403)
 }
 
+export interface StudentPasskey {
+  passkey_id: number
+  device_label: string | null
+  rp_id: string
+  created_at: string
+}
+
 export interface StudentProfile {
   enrollment_no: string
   student_name: string
@@ -23,6 +44,20 @@ export interface StudentProfile {
   branch: string
   section: string
   lab_batch: string | null
+  biometric_enrolled?: boolean
+  passkeys_count?: number
+  passkeys?: StudentPasskey[]
+}
+
+export interface BiometricProof {
+  challenge_id: number
+  credential: AuthenticationResponseJSON | { demo: true }
+}
+
+export interface EnrollBiometricResponse {
+  message: string
+  passkey_id: number
+  device_label: string | null
 }
 
 export interface SubjectItem {
@@ -215,7 +250,12 @@ export async function fetchStudentDashboard(
       totalClasses > 0 ? Math.round((totalAttended / totalClasses) * 100) : 0
 
     return {
-      student: { ...demoStudent },
+      student: {
+        ...demoStudent,
+        biometric_enrolled: demoPasskeys.length > 0,
+        passkeys_count: demoPasskeys.length,
+        passkeys: demoPasskeys.map((item) => ({ ...item })),
+      },
       overall_percentage: overallPercentage,
       total_attended: totalAttended,
       total_classes: totalClasses,
@@ -324,6 +364,37 @@ export async function fetchStudentDashboard(
           : 0
 
   const rawProfile = raw.profile ?? raw.student
+  const rawPasskeys = Array.isArray(rawProfile?.passkeys)
+    ? rawProfile.passkeys
+    : Array.isArray((raw as { passkeys?: unknown }).passkeys)
+      ? ((raw as { passkeys: StudentPasskey[] }).passkeys)
+      : undefined
+  const normalizedPasskeys: StudentPasskey[] | undefined = rawPasskeys
+    ? rawPasskeys.map((item) => ({
+        passkey_id: Number(item.passkey_id),
+        device_label:
+          typeof item.device_label === "string" && item.device_label.trim()
+            ? item.device_label.trim()
+            : null,
+        rp_id: typeof item.rp_id === "string" ? item.rp_id : "",
+        created_at: typeof item.created_at === "string" ? item.created_at : "",
+      }))
+    : undefined
+  const passkeysCount =
+    typeof rawProfile?.passkeys_count === "number"
+      ? rawProfile.passkeys_count
+      : normalizedPasskeys?.length
+  const biometricEnrolled =
+    typeof rawProfile?.biometric_enrolled === "boolean"
+      ? rawProfile.biometric_enrolled
+      : typeof (raw as { biometric_enrolled?: unknown }).biometric_enrolled === "boolean"
+        ? ((raw as { biometric_enrolled: boolean }).biometric_enrolled)
+        : normalizedPasskeys
+          ? normalizedPasskeys.length > 0
+          : typeof passkeysCount === "number"
+            ? passkeysCount > 0
+            : false
+
   const rawActiveSession =
     raw.active_session ??
     (Array.isArray(raw.active_sessions) && raw.active_sessions.length > 0
@@ -339,6 +410,9 @@ export async function fetchStudentDashboard(
       branch: rawProfile?.branch ?? "",
       section: rawProfile?.section ?? "",
       lab_batch: rawProfile?.lab_batch ?? null,
+      biometric_enrolled: biometricEnrolled,
+      passkeys_count: passkeysCount ?? 0,
+      passkeys: normalizedPasskeys ?? [],
     },
     overall_percentage: overallPercentage,
     total_attended: totalAttended,
@@ -368,10 +442,276 @@ export async function fetchStudentDashboard(
   }
 }
 
+function assertWebAuthnAvailable(): void {
+  if (typeof window === "undefined") {
+    throw new Error("Biometric passkeys are only available in the browser.")
+  }
+  if (!window.isSecureContext) {
+    throw new Error(
+      "Device biometrics require HTTPS (or localhost). Open Smart Presence over a secure HTTPS connection."
+    )
+  }
+  if (!browserSupportsWebAuthn()) {
+    throw new Error(
+      "This browser does not support WebAuthn fingerprint or Face ID passkeys. Try Chrome, Safari, or Edge."
+    )
+  }
+}
+
+export async function isPlatformBiometricAvailable(): Promise<boolean> {
+  if (typeof window === "undefined" || !window.isSecureContext || !browserSupportsWebAuthn()) {
+    return false
+  }
+  try {
+    return await platformAuthenticatorIsAvailable()
+  } catch {
+    return false
+  }
+}
+
+function getDefaultDeviceLabel(): string {
+  if (typeof navigator === "undefined") return "Registered Device"
+  const ua = navigator.userAgent || ""
+  if (/android/i.test(ua)) return "Android Device"
+  if (/iphone/i.test(ua)) return "iPhone"
+  if (/ipad/i.test(ua)) return "iPad"
+  if (/windows/i.test(ua)) return "Windows Device"
+  if (/macintosh|mac os/i.test(ua)) return "Mac Device"
+  return "Student Device"
+}
+
+function formatWebAuthnError(caught: unknown, mode: "enroll" | "assert"): Error {
+  if (caught instanceof ApiError) {
+    return caught
+  }
+
+  const causeName =
+    caught instanceof WebAuthnError && caught.cause instanceof Error ? caught.cause.name : ""
+  const errName =
+    causeName || (caught instanceof Error ? caught.name : "")
+  const errCode = caught instanceof WebAuthnError ? caught.code : ""
+
+  if (errName === "NotAllowedError" || errName === "AbortError" || errCode === "ERROR_CEREMONY_ABORTED") {
+    return new Error(
+      mode === "assert"
+        ? "Fingerprint prompt was cancelled or timed out. Tap Confirm with biometrics to try again."
+        : "Fingerprint enrollment was cancelled or timed out. Tap Enroll Device Fingerprint to try again."
+    )
+  }
+
+  if (errName === "InvalidStateError" || errCode === "ERROR_AUTHENTICATOR_PREVIOUSLY_REGISTERED") {
+    return new Error("This device fingerprint is already enrolled for your account.")
+  }
+
+  if (errName === "SecurityError" || errCode === "ERROR_INVALID_DOMAIN" || errCode === "ERROR_INVALID_RP_ID") {
+    return new Error(
+      "Biometric verification failed security origin checks. Open the portal over HTTPS (or localhost)."
+    )
+  }
+
+  if (
+    errName === "NotSupportedError" ||
+    errCode === "ERROR_AUTHENTICATOR_MISSING_USER_VERIFICATION_SUPPORT" ||
+    errCode === "ERROR_AUTHENTICATOR_MISSING_DISCOVERABLE_CREDENTIAL_SUPPORT"
+  ) {
+    return new Error(
+      "Biometric passkeys (Fingerprint / Face ID) are not supported or set up on this device."
+    )
+  }
+
+  if (caught instanceof Error && caught.message.trim()) {
+    return new Error(caught.message)
+  }
+
+  return new Error(
+    mode === "assert"
+      ? "Unable to verify device biometrics. Please try again."
+      : "Unable to enroll device fingerprint. Please try again."
+  )
+}
+
+export async function enrollBiometricPasskey(
+  accessToken: string,
+  demoMode: boolean,
+  deviceLabel?: string
+): Promise<EnrollBiometricResponse> {
+  if (demoMode) {
+    await new Promise((resolve) => setTimeout(resolve, 450))
+    const label = deviceLabel?.trim() || "Demo Device"
+    const nextId = demoPasskeys.reduce((max, item) => Math.max(max, item.passkey_id), 0) + 1
+    demoPasskeys.push({
+      passkey_id: nextId,
+      device_label: label,
+      rp_id: "localhost",
+      created_at: new Date().toLocaleDateString("en-US", {
+        month: "short",
+        day: "numeric",
+        year: "numeric",
+      }),
+    })
+    return {
+      message: "Biometric fingerprint enrolled (Demo)",
+      passkey_id: nextId,
+      device_label: label,
+    }
+  }
+
+  assertWebAuthnAvailable()
+
+  const optionsRes = await fetch(`${API_BASE}/student/biometric/register/options`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${accessToken}` },
+  })
+  const optionsBody = await parseJsonSafe(optionsRes)
+  const optionsDetail = extractErrorDetail(optionsBody)
+
+  if (!optionsRes.ok || !optionsBody || typeof optionsBody !== "object") {
+    throw new ApiError(
+      optionsDetail || "Unable to start device fingerprint enrollment.",
+      optionsRes.status
+    )
+  }
+
+  const optionsPayload = optionsBody as {
+    challenge_id?: number
+    options?: PublicKeyCredentialCreationOptionsJSON
+  }
+  if (typeof optionsPayload.challenge_id !== "number" || !optionsPayload.options) {
+    throw new Error("Invalid registration options returned by server.")
+  }
+
+  let credential: RegistrationResponseJSON
+  try {
+    credential = await startRegistration({ optionsJSON: optionsPayload.options })
+  } catch (caught) {
+    throw formatWebAuthnError(caught, "enroll")
+  }
+
+  const resolvedLabel = deviceLabel?.trim() || getDefaultDeviceLabel()
+  const verifyRes = await fetch(`${API_BASE}/student/biometric/register/verify`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      challenge_id: optionsPayload.challenge_id,
+      credential,
+      device_label: resolvedLabel,
+    }),
+  })
+  const verifyBody = await parseJsonSafe(verifyRes)
+  const verifyDetail = extractErrorDetail(verifyBody)
+
+  if (!verifyRes.ok) {
+    throw new ApiError(
+      verifyDetail || "Unable to verify device fingerprint enrollment.",
+      verifyRes.status
+    )
+  }
+
+  const verified =
+    verifyBody && typeof verifyBody === "object"
+      ? (verifyBody as Partial<EnrollBiometricResponse>)
+      : {}
+
+  return {
+    message:
+      typeof verified.message === "string" && verified.message.trim()
+        ? verified.message
+        : "Biometric fingerprint enrolled",
+    passkey_id: Number(verified.passkey_id ?? 0),
+    device_label:
+      typeof verified.device_label === "string" && verified.device_label.trim()
+        ? verified.device_label
+        : resolvedLabel,
+  }
+}
+
+export async function removeBiometricPasskey(
+  passkeyId: number,
+  accessToken: string,
+  demoMode: boolean
+): Promise<{ message: string }> {
+  if (demoMode) {
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    const idx = demoPasskeys.findIndex((item) => item.passkey_id === passkeyId)
+    if (idx !== -1) {
+      demoPasskeys.splice(idx, 1)
+    }
+    return { message: "Biometric passkey removed (Demo)" }
+  }
+
+  const response = await fetch(`${API_BASE}/student/biometric/passkeys/${passkeyId}`, {
+    method: "DELETE",
+    headers: { Authorization: `Bearer ${accessToken}` },
+  })
+  const body = await parseJsonSafe(response)
+  const detail = extractErrorDetail(body)
+
+  if (!response.ok) {
+    throw new ApiError(detail || "Unable to remove biometric passkey.", response.status)
+  }
+
+  const message =
+    body && typeof body === "object" && typeof (body as { message?: unknown }).message === "string"
+      ? String((body as { message: string }).message)
+      : "Biometric passkey removed"
+
+  return { message }
+}
+
+export async function requestBiometricAssertion(
+  accessToken: string,
+  demoMode: boolean
+): Promise<BiometricProof> {
+  if (demoMode) {
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    return { challenge_id: 0, credential: { demo: true } }
+  }
+
+  assertWebAuthnAvailable()
+
+  const optionsRes = await fetch(`${API_BASE}/student/biometric/assert/options`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${accessToken}` },
+  })
+  const optionsBody = await parseJsonSafe(optionsRes)
+  const optionsDetail = extractErrorDetail(optionsBody)
+
+  if (!optionsRes.ok || !optionsBody || typeof optionsBody !== "object") {
+    throw new ApiError(
+      optionsDetail || "Unable to start biometric verification.",
+      optionsRes.status
+    )
+  }
+
+  const optionsPayload = optionsBody as {
+    challenge_id?: number
+    options?: PublicKeyCredentialRequestOptionsJSON
+  }
+  if (typeof optionsPayload.challenge_id !== "number" || !optionsPayload.options) {
+    throw new Error("Invalid biometric challenge returned by server.")
+  }
+
+  let credential: AuthenticationResponseJSON
+  try {
+    credential = await startAuthentication({ optionsJSON: optionsPayload.options })
+  } catch (caught) {
+    throw formatWebAuthnError(caught, "assert")
+  }
+
+  return {
+    challenge_id: optionsPayload.challenge_id,
+    credential,
+  }
+}
+
 export async function markAttendance(
   sessionToken: string,
   accessToken: string,
-  demoMode: boolean
+  demoMode: boolean,
+  biometricProof?: BiometricProof
 ): Promise<MarkResponse> {
   if (demoMode) {
     await new Promise((resolve) => setTimeout(resolve, 500))
@@ -398,11 +738,24 @@ export async function markAttendance(
     return { status: 404, message: "Invalid or expired session token" }
   }
 
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${accessToken}`,
+  }
+  let requestBody: string | undefined
+  if (biometricProof) {
+    headers["Content-Type"] = "application/json"
+    requestBody = JSON.stringify({
+      challenge_id: biometricProof.challenge_id,
+      credential: biometricProof.credential,
+    })
+  }
+
   const response = await fetch(
     `${API_BASE}/student/attendance/mark?token=${encodeURIComponent(sessionToken)}`,
     {
       method: "POST",
-      headers: { Authorization: `Bearer ${accessToken}` },
+      headers,
+      body: requestBody,
     }
   )
 
@@ -434,6 +787,17 @@ export async function markAttendance(
 
   if (response.status === 403) {
     const lowerDetail = detail.toLowerCase()
+    if (
+      lowerDetail.includes("biometric") ||
+      lowerDetail.includes("fingerprint") ||
+      lowerDetail.includes("enroll") ||
+      lowerDetail.includes("passkey")
+    ) {
+      return {
+        status: 403,
+        message: detail || "Biometric fingerprint verification is required for this session",
+      }
+    }
     if (lowerDetail.includes("closed")) {
       return { status: 403, message: "Session is CLOSED" }
     }
@@ -462,6 +826,15 @@ export async function markAttendance(
   )
 }
 
+const demoPasskeys: StudentPasskey[] = [
+  {
+    passkey_id: 1,
+    device_label: "Demo Device",
+    rp_id: "localhost",
+    created_at: "Dec 1, 2026",
+  },
+]
+
 // Demo fixtures used when NEXT_PUBLIC_DEMO_MODE / Demo Mode toggle is active.
 export const demoStudent: StudentProfile = {
   enrollment_no: "TEST001",
@@ -471,6 +844,9 @@ export const demoStudent: StudentProfile = {
   branch: "CSE",
   section: "A",
   lab_batch: "A1",
+  biometric_enrolled: true,
+  passkeys_count: 1,
+  passkeys: demoPasskeys,
 }
 
 export const demoActiveSession: ActiveSessionItem = {

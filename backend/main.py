@@ -1,14 +1,18 @@
 import datetime
 import io
+import ipaddress
+import json
 import os
 from pathlib import Path
+import re
 import secrets
 from typing import Annotated, Any, Literal
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import bcrypt
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -18,6 +22,23 @@ from psycopg import Error
 from psycopg.errors import UniqueViolation
 from pydantic import BaseModel, Field
 import qrcode
+import webauthn
+from webauthn.helpers import (
+    base64url_to_bytes,
+    bytes_to_base64url,
+    options_to_json,
+)
+from webauthn.helpers.exceptions import (
+    InvalidAuthenticationResponse,
+    InvalidRegistrationResponse,
+    WebAuthnException,
+)
+from webauthn.helpers.structs import (
+    AuthenticatorAttachment,
+    AuthenticatorSelectionCriteria,
+    PublicKeyCredentialDescriptor,
+    UserVerificationRequirement,
+)
 
 try:
     from database import get_db
@@ -78,6 +99,163 @@ class OverrideAttendanceRequest(BaseModel):
         str, Field(..., min_length=1, description="Student enrollment number")
     ]
     status: Literal["PRESENT", "ABSENT"]
+
+
+class BiometricRegisterVerifyRequest(BaseModel):
+    """Request payload to verify and store a newly enrolled WebAuthn passkey."""
+
+    challenge_id: int
+    credential: dict[str, Any]
+    device_label: Annotated[str | None, Field(default=None, max_length=100)]
+
+
+class BiometricMarkRequest(BaseModel):
+    """WebAuthn assertion payload required when marking attendance."""
+
+    challenge_id: int
+    credential: dict[str, Any]
+
+
+_webauthn_tables_ready = False
+
+
+def _ensure_webauthn_tables(db: psycopg.Connection) -> None:
+    """Create WebAuthn tables once per process if they do not already exist."""
+    global _webauthn_tables_ready
+    if _webauthn_tables_ready:
+        return
+    cursor = db.cursor()
+    try:
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS student_passkeys (
+                passkey_id SERIAL PRIMARY KEY,
+                enrollment_no varchar(20) NOT NULL REFERENCES students(enrollment_no) ON DELETE CASCADE,
+                credential_id text NOT NULL UNIQUE,
+                public_key bytea NOT NULL,
+                sign_count integer NOT NULL DEFAULT 0,
+                rp_id varchar(255) NOT NULL,
+                device_label varchar(100),
+                created_at timestamptz NOT NULL DEFAULT NOW()
+            );
+            """
+        )
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS webauthn_challenges (
+                challenge_id SERIAL PRIMARY KEY,
+                enrollment_no varchar(20) NOT NULL REFERENCES students(enrollment_no) ON DELETE CASCADE,
+                purpose varchar(20) NOT NULL,
+                challenge bytea NOT NULL,
+                rp_id varchar(255) NOT NULL,
+                origin varchar(255) NOT NULL,
+                expires_at timestamptz NOT NULL,
+                used boolean NOT NULL DEFAULT FALSE
+            );
+            """
+        )
+        db.commit()
+        _webauthn_tables_ready = True
+    except Error:
+        db.rollback()
+        raise
+    finally:
+        cursor.close()
+
+
+def _resolve_webauthn_context(request: Request) -> tuple[str, str]:
+    """Validate the request Origin (or WEBAUTHN_ORIGIN fallback) and derive (origin, rp_id)."""
+    raw_origin = (
+        request.headers.get("origin") or os.getenv("WEBAUTHN_ORIGIN") or ""
+    ).strip()
+    origin = raw_origin.rstrip("/")
+    if not origin:
+        raise HTTPException(
+            status_code=400, detail="Missing Origin header for WebAuthn"
+        )
+
+    parsed = urlparse(origin)
+    if (
+        parsed.scheme not in ("http", "https")
+        or not parsed.hostname
+        or parsed.path
+        or parsed.query
+        or parsed.fragment
+        or parsed.username
+        or parsed.password
+    ):
+        raise HTTPException(
+            status_code=400, detail="Invalid Origin header for WebAuthn"
+        )
+
+    is_localhost_http = parsed.scheme == "http" and parsed.hostname == "localhost"
+    is_secure_scheme = parsed.scheme == "https" or (
+        parsed.scheme == "http" and parsed.hostname in ("localhost", "127.0.0.1")
+    )
+    matches_cors = (
+        origin in CORS_ORIGINS
+        or "*" in CORS_ORIGINS
+        or bool(CORS_ORIGIN_REGEX and re.fullmatch(CORS_ORIGIN_REGEX, origin))
+        or is_localhost_http
+    )
+    if not (is_secure_scheme and matches_cors):
+        raise HTTPException(
+            status_code=400, detail="Origin is not allowed for WebAuthn"
+        )
+
+    rp_id = (os.getenv("WEBAUTHN_RP_ID") or "").strip() or parsed.hostname
+    try:
+        ipaddress.ip_address(rp_id)
+    except ValueError:
+        pass
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail="WebAuthn requires a domain name or localhost (not an IP address)",
+        )
+
+    return origin, rp_id
+
+
+def _fetch_valid_challenge(
+    cursor: psycopg.Cursor[Any],
+    *,
+    challenge_id: int,
+    enrollment_no: str,
+    purpose: str,
+    rp_id: str,
+    origin: str,
+    error_status: int,
+    error_detail: str,
+) -> bytes:
+    """Lock and validate an unused, unexpired WebAuthn challenge for the student."""
+    cursor.execute(
+        """
+        SELECT challenge, rp_id, origin, expires_at, used
+        FROM webauthn_challenges
+        WHERE challenge_id = %s
+          AND enrollment_no = %s
+          AND purpose = %s
+        FOR UPDATE;
+        """,
+        (challenge_id, enrollment_no, purpose),
+    )
+    row = cursor.fetchone()
+    if row is None:
+        raise HTTPException(status_code=error_status, detail=error_detail)
+
+    stored_challenge, stored_rp_id, stored_origin, expires_at, used = row
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=datetime.timezone.utc)
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    if (
+        used
+        or expires_at <= now_utc
+        or stored_rp_id != rp_id
+        or stored_origin != origin
+    ):
+        raise HTTPException(status_code=error_status, detail=error_detail)
+    return bytes(stored_challenge)
 
 
 def _now_in_app_tz() -> datetime.datetime:
@@ -825,18 +1003,291 @@ def override_session_attendance(
         cursor.close()
 
 
+@app.post("/student/biometric/register/options")
+def biometric_register_options(
+    request: Request,
+    payload: dict[str, Any] = Depends(require_student),
+    db: psycopg.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    """Generate WebAuthn registration options and store a 5-minute challenge."""
+    _ensure_webauthn_tables(db)
+    origin, rp_id = _resolve_webauthn_context(request)
+    enrollment_no = payload["enrollment_no"]
+    cursor = db.cursor()
+    try:
+        cursor.execute(
+            "SELECT student_name FROM students WHERE enrollment_no = %s;",
+            (enrollment_no,),
+        )
+        student_row = cursor.fetchone()
+        if student_row is None:
+            raise HTTPException(status_code=404, detail="Student not found")
+        student_name = student_row[0]
+
+        cursor.execute(
+            """
+            SELECT credential_id
+            FROM student_passkeys
+            WHERE enrollment_no = %s AND rp_id = %s;
+            """,
+            (enrollment_no, rp_id),
+        )
+        exclude_credentials = [
+            PublicKeyCredentialDescriptor(id=base64url_to_bytes(row[0]))
+            for row in cursor.fetchall()
+        ]
+
+        opts = webauthn.generate_registration_options(
+            rp_id=rp_id,
+            rp_name="Smart Presence",
+            user_id=enrollment_no.encode("utf-8"),
+            user_name=enrollment_no,
+            user_display_name=student_name,
+            authenticator_selection=AuthenticatorSelectionCriteria(
+                authenticator_attachment=AuthenticatorAttachment.PLATFORM,
+                user_verification=UserVerificationRequirement.REQUIRED,
+            ),
+            exclude_credentials=exclude_credentials,
+        )
+        expires_at = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(
+            minutes=5
+        )
+        cursor.execute(
+            """
+            INSERT INTO webauthn_challenges (
+                enrollment_no, purpose, challenge, rp_id, origin, expires_at
+            )
+            VALUES (%s, %s, %s, %s, %s, %s)
+            RETURNING challenge_id;
+            """,
+            (enrollment_no, "register", opts.challenge, rp_id, origin, expires_at),
+        )
+        challenge_row = cursor.fetchone()
+        assert challenge_row is not None
+        challenge_id = int(challenge_row[0])
+        db.commit()
+        return {
+            "challenge_id": challenge_id,
+            "options": json.loads(options_to_json(opts)),
+        }
+    except HTTPException:
+        db.rollback()
+        raise
+    except Error:
+        db.rollback()
+        raise
+    finally:
+        cursor.close()
+
+
+@app.post("/student/biometric/register/verify")
+def biometric_register_verify(
+    body: BiometricRegisterVerifyRequest,
+    request: Request,
+    payload: dict[str, Any] = Depends(require_student),
+    db: psycopg.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    """Verify a WebAuthn registration attestation and persist the student's passkey."""
+    _ensure_webauthn_tables(db)
+    origin, rp_id = _resolve_webauthn_context(request)
+    enrollment_no = payload["enrollment_no"]
+    clean_label = body.device_label.strip() if body.device_label else None
+    if clean_label == "":
+        clean_label = None
+
+    cursor = db.cursor()
+    try:
+        expected_challenge = _fetch_valid_challenge(
+            cursor,
+            challenge_id=body.challenge_id,
+            enrollment_no=enrollment_no,
+            purpose="register",
+            rp_id=rp_id,
+            origin=origin,
+            error_status=400,
+            error_detail="Invalid or expired biometric registration challenge",
+        )
+        try:
+            verified = webauthn.verify_registration_response(
+                credential=body.credential,
+                expected_challenge=expected_challenge,
+                expected_rp_id=rp_id,
+                expected_origin=origin,
+                require_user_verification=True,
+            )
+        except (InvalidRegistrationResponse, WebAuthnException) as exc:
+            db.rollback()
+            raise HTTPException(
+                status_code=400,
+                detail=f"Biometric registration verification failed: {exc}",
+            )
+
+        cursor.execute(
+            "UPDATE webauthn_challenges SET used = TRUE WHERE challenge_id = %s;",
+            (body.challenge_id,),
+        )
+        credential_id_b64 = bytes_to_base64url(verified.credential_id)
+        cursor.execute(
+            """
+            INSERT INTO student_passkeys (
+                enrollment_no, credential_id, public_key, sign_count, rp_id, device_label
+            )
+            VALUES (%s, %s, %s, %s, %s, %s)
+            RETURNING passkey_id;
+            """,
+            (
+                enrollment_no,
+                credential_id_b64,
+                bytes(verified.credential_public_key),
+                int(verified.sign_count),
+                rp_id,
+                clean_label,
+            ),
+        )
+        passkey_row = cursor.fetchone()
+        assert passkey_row is not None
+        passkey_id = int(passkey_row[0])
+        db.commit()
+        return {
+            "message": "Biometric fingerprint enrolled",
+            "passkey_id": passkey_id,
+            "device_label": clean_label,
+        }
+    except UniqueViolation:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="This biometric passkey is already enrolled",
+        )
+    except HTTPException:
+        db.rollback()
+        raise
+    except Error:
+        db.rollback()
+        raise
+    finally:
+        cursor.close()
+
+
+@app.delete("/student/biometric/passkeys/{passkey_id}")
+def delete_student_passkey(
+    passkey_id: int,
+    payload: dict[str, Any] = Depends(require_student),
+    db: psycopg.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    """Remove an enrolled biometric passkey belonging to the authenticated student."""
+    _ensure_webauthn_tables(db)
+    enrollment_no = payload["enrollment_no"]
+    cursor = db.cursor()
+    try:
+        cursor.execute(
+            """
+            DELETE FROM student_passkeys
+            WHERE passkey_id = %s AND enrollment_no = %s
+            RETURNING passkey_id;
+            """,
+            (passkey_id, enrollment_no),
+        )
+        deleted = cursor.fetchone()
+        if deleted is None:
+            raise HTTPException(status_code=404, detail="Passkey not found")
+        db.commit()
+        return {
+            "message": "Biometric passkey removed",
+            "passkey_id": int(deleted[0]),
+        }
+    except HTTPException:
+        db.rollback()
+        raise
+    except Error:
+        db.rollback()
+        raise
+    finally:
+        cursor.close()
+
+
+@app.post("/student/biometric/assert/options")
+def biometric_assert_options(
+    request: Request,
+    payload: dict[str, Any] = Depends(require_student),
+    db: psycopg.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    """Generate WebAuthn assertion options for attendance verification."""
+    _ensure_webauthn_tables(db)
+    origin, rp_id = _resolve_webauthn_context(request)
+    enrollment_no = payload["enrollment_no"]
+    cursor = db.cursor()
+    try:
+        cursor.execute(
+            """
+            SELECT credential_id
+            FROM student_passkeys
+            WHERE enrollment_no = %s AND rp_id = %s
+            ORDER BY created_at ASC;
+            """,
+            (enrollment_no, rp_id),
+        )
+        rows = cursor.fetchall()
+        if not rows:
+            raise HTTPException(
+                status_code=400,
+                detail="No fingerprint enrolled for this site yet. Enroll your fingerprint first.",
+            )
+
+        allow_credentials = [
+            PublicKeyCredentialDescriptor(id=base64url_to_bytes(row[0])) for row in rows
+        ]
+        opts = webauthn.generate_authentication_options(
+            rp_id=rp_id,
+            allow_credentials=allow_credentials,
+            user_verification=UserVerificationRequirement.REQUIRED,
+        )
+        expires_at = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(
+            minutes=5
+        )
+        cursor.execute(
+            """
+            INSERT INTO webauthn_challenges (
+                enrollment_no, purpose, challenge, rp_id, origin, expires_at
+            )
+            VALUES (%s, %s, %s, %s, %s, %s)
+            RETURNING challenge_id;
+            """,
+            (enrollment_no, "mark", opts.challenge, rp_id, origin, expires_at),
+        )
+        challenge_row = cursor.fetchone()
+        assert challenge_row is not None
+        challenge_id = int(challenge_row[0])
+        db.commit()
+        return {
+            "challenge_id": challenge_id,
+            "options": json.loads(options_to_json(opts)),
+        }
+    except HTTPException:
+        db.rollback()
+        raise
+    except Error:
+        db.rollback()
+        raise
+    finally:
+        cursor.close()
+
+
 @app.post("/student/attendance/mark")
 def attendance_mark(
     token: str,
-    payload: dict[str, Any] = Depends(jwt_auth),
+    request: Request,
+    body: BiometricMarkRequest | None = None,
+    payload: dict[str, Any] = Depends(require_student),
     db: psycopg.Connection = Depends(get_db),
 ) -> dict[str, str]:
-    if payload.get("role") != "student":
-        raise HTTPException(
-            status_code=403, detail="not allowed to perform this action"
-        )
+    require_biometric = (
+        os.getenv("REQUIRE_BIOMETRIC_ATTENDANCE", "true").strip().lower() != "false"
+    )
+    if require_biometric:
+        _ensure_webauthn_tables(db)
 
-    enrollment_no = payload.get("enrollment_no")
+    enrollment_no = payload["enrollment_no"]
     cursor = db.cursor()
     try:
         cursor.execute(
@@ -890,6 +1341,73 @@ def attendance_mark(
                 detail="Class / Lab Batch mismatch — you are not eligible for this session",
             )
 
+        if require_biometric:
+            if body is None:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Biometric fingerprint verification is required before marking attendance.",
+                )
+            origin, rp_id = _resolve_webauthn_context(request)
+            expected_challenge = _fetch_valid_challenge(
+                cursor,
+                challenge_id=body.challenge_id,
+                enrollment_no=enrollment_no,
+                purpose="mark",
+                rp_id=rp_id,
+                origin=origin,
+                error_status=403,
+                error_detail="Fingerprint verification failed. Please try again.",
+            )
+            credential_id = body.credential.get("id")
+            if not isinstance(credential_id, str) or not credential_id:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Fingerprint verification failed. Please try again.",
+                )
+            cursor.execute(
+                """
+                SELECT passkey_id, public_key, sign_count
+                FROM student_passkeys
+                WHERE enrollment_no = %s
+                  AND credential_id = %s
+                  AND rp_id = %s
+                FOR UPDATE;
+                """,
+                (enrollment_no, credential_id, rp_id),
+            )
+            passkey_row = cursor.fetchone()
+            if passkey_row is None:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Fingerprint verification failed. Please try again.",
+                )
+            passkey_id, public_key, sign_count = passkey_row
+            try:
+                verified = webauthn.verify_authentication_response(
+                    credential=body.credential,
+                    expected_challenge=expected_challenge,
+                    expected_rp_id=rp_id,
+                    expected_origin=origin,
+                    credential_public_key=bytes(public_key),
+                    credential_current_sign_count=int(sign_count),
+                    require_user_verification=True,
+                )
+            except (InvalidAuthenticationResponse, WebAuthnException):
+                db.rollback()
+                raise HTTPException(
+                    status_code=403,
+                    detail="Fingerprint verification failed. Please try again.",
+                )
+
+            cursor.execute(
+                "UPDATE webauthn_challenges SET used = TRUE WHERE challenge_id = %s;",
+                (body.challenge_id,),
+            )
+            cursor.execute(
+                "UPDATE student_passkeys SET sign_count = %s WHERE passkey_id = %s;",
+                (int(verified.new_sign_count), passkey_id),
+            )
+
         marked_time = _now_in_app_tz().time()
         cursor.execute(
             """
@@ -910,6 +1428,9 @@ def attendance_mark(
         raise HTTPException(
             status_code=409, detail="Attendance already marked for this session"
         )
+    except HTTPException:
+        db.rollback()
+        raise
     except Error:
         db.rollback()
         raise
@@ -961,6 +1482,7 @@ def get_student_dashboard(
     payload: dict[str, Any] = Depends(require_student),
     db: psycopg.Connection = Depends(get_db),
 ) -> dict[str, Any]:
+    _ensure_webauthn_tables(db)
     enrollment_no = payload["enrollment_no"]
     cursor = db.cursor()
     try:
@@ -984,6 +1506,26 @@ def get_student_dashboard(
         if profile_row is None:
             raise HTTPException(status_code=404, detail="Student not found")
 
+        cursor.execute(
+            """
+            SELECT passkey_id, device_label, rp_id, created_at
+            FROM student_passkeys
+            WHERE enrollment_no = %s
+            ORDER BY created_at DESC, passkey_id DESC;
+            """,
+            (enrollment_no,),
+        )
+        passkeys = [
+            {
+                "passkey_id": int(pk_row[0]),
+                "device_label": pk_row[1],
+                "rp_id": pk_row[2],
+                "created_at": pk_row[3].isoformat() if pk_row[3] is not None else None,
+            }
+            for pk_row in cursor.fetchall()
+        ]
+        biometric_enrolled = len(passkeys) > 0
+
         profile = {
             "enrollment_no": profile_row[0],
             "student_name": profile_row[1],
@@ -992,6 +1534,9 @@ def get_student_dashboard(
             "branch": profile_row[4],
             "section": profile_row[5],
             "lab_batch": profile_row[6],
+            "biometric_enrolled": biometric_enrolled,
+            "passkeys_count": len(passkeys),
+            "passkeys": passkeys,
         }
         class_id = profile["class_id"]
         lab_batch = profile["lab_batch"]
@@ -1188,6 +1733,7 @@ def get_student_dashboard(
 
         return {
             "profile": profile,
+            "biometric_enrolled": biometric_enrolled,
             "overall": overall,
             "active_sessions": active_sessions,
             "subjects": subjects,
