@@ -24,7 +24,6 @@ import {
   ScanLine,
   ShieldCheck,
   Sparkles,
-  Trash2,
   UserRound,
   X,
 } from "lucide-react"
@@ -37,7 +36,6 @@ import {
   isPlatformBiometricAvailable,
   login,
   markAttendance,
-  removeBiometricPasskey,
   requestBiometricAssertion,
   verifyToken,
   type AttendanceStatus,
@@ -551,7 +549,7 @@ function HomeDashboard({
             <h2>No active class session</h2>
           </div>
           <div className="hero-meta">
-            <span>Enter a faculty session token anytime</span>
+            <span>Open Scan QR to scan your classroom QR code</span>
           </div>
           <div className="checkin-box">
             <div className="checkin-meta">
@@ -769,9 +767,14 @@ function Scanner({
   const requestIdRef = useRef(0)
   const flashTimeoutRef = useRef<number | null>(null)
   const lastScanAtRef = useRef(0)
+  const tokenRef = useRef(token)
   const proximityRef = useRef(proximity)
   const biometricRef = useRef(biometric)
   const biometricProofRef = useRef<BiometricProof | null>(biometricProof)
+
+  useEffect(() => {
+    tokenRef.current = token
+  }, [token])
 
   useEffect(() => {
     proximityRef.current = proximity
@@ -912,7 +915,11 @@ function Scanner({
     if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
       setCameraActive(false)
       setCameraStatus("error")
-      setCameraError("Camera access requires HTTPS (or localhost). You can still paste the session token below.")
+      setCameraError(
+        demoMode
+          ? "Camera access requires HTTPS (or localhost). You can still select a demo scenario below."
+          : "Camera access requires HTTPS (or localhost) to scan the classroom QR code."
+      )
       return
     }
 
@@ -938,7 +945,7 @@ function Scanner({
         }
         setCameraActive(false)
         setCameraStatus("error")
-        setCameraError("Camera preview could not be initialized. You can still paste the session token below.")
+        setCameraError("Camera preview could not be initialized. Tap Enable Camera to retry.")
         return
       }
 
@@ -1011,9 +1018,9 @@ function Scanner({
                 setScanNotice("QR scanned — submitting attendance…")
                 void submitToken(decoded)
               } else if (!proximityRef.current) {
-                setScanNotice("QR scanned — confirm BLE proximity and biometrics, then tap Verify")
+                setScanNotice("QR scanned — enable BLE proximity and confirm biometrics to mark attendance")
               } else {
-                setScanNotice("QR scanned — confirm biometrics and tap Verify")
+                setScanNotice("QR scanned — confirm biometrics below to verify automatically")
               }
               return
             }
@@ -1031,22 +1038,18 @@ function Scanner({
       stopCamera("error")
       const errName = caught instanceof DOMException || caught instanceof Error ? caught.name : ""
       if (errName === "NotAllowedError" || errName === "PermissionDeniedError") {
-        setCameraError(
-          "Camera permission denied. Allow camera access in browser settings or paste the session token below."
-        )
+        setCameraError("Camera permission denied. Allow camera access in browser settings and tap Enable Camera.")
       } else if (errName === "NotFoundError" || errName === "DevicesNotFoundError") {
-        setCameraError("No camera found on this device. You can still paste the session token below.")
+        setCameraError("No camera found on this device.")
       } else if (errName === "NotReadableError" || errName === "TrackStartError") {
-        setCameraError(
-          "Camera is in use by another app. Close it and tap Enable Camera, or paste the session token below."
-        )
+        setCameraError("Camera is in use by another app. Close it and tap Enable Camera.")
       } else if (errName === "OverconstrainedError") {
-        setCameraError("Rear camera unavailable. Tap Enable Camera to retry or paste the session token below.")
+        setCameraError("Rear camera unavailable. Tap Enable Camera to retry.")
       } else {
         setCameraError(
           caught instanceof Error && caught.message
-            ? `${caught.message}. You can still paste the session token below.`
-            : "Unable to access camera. You can still paste the session token below."
+            ? `${caught.message}. Tap Enable Camera to retry.`
+            : "Unable to access camera. Tap Enable Camera to retry."
         )
       }
     }
@@ -1086,16 +1089,58 @@ function Scanner({
       if (!mountedRef.current) return
       await onPasskeyChanged()
       if (!mountedRef.current) return
+
+      const pendingToken = tokenRef.current.trim()
+      if (pendingToken && proximityRef.current) {
+        setBiometricBusy("verifying")
+        try {
+          const proof = await requestBiometricAssertion(accessToken, demoMode)
+          if (!mountedRef.current) return
+          biometricProofRef.current = proof
+          biometricRef.current = true
+          setBiometricProof(proof)
+          setBiometric(true)
+          setBiometricBusy(null)
+          await submitToken(pendingToken)
+          return
+        } catch (assertCaught) {
+          if (!mountedRef.current) return
+          if (assertCaught instanceof ApiError && assertCaught.status === 401) {
+            onSessionExpired()
+            return
+          }
+          clearBiometricProof()
+          setBiometricNotice(
+            res.device_label
+              ? `Fingerprint enrolled (${res.device_label}). Tap Confirm with biometrics to mark attendance.`
+              : "Device fingerprint enrolled. Tap Confirm with biometrics to mark attendance."
+          )
+          return
+        }
+      }
+
       setBiometricNotice(
         res.device_label
-          ? `Fingerprint enrolled (${res.device_label}). Tap Confirm with biometrics to verify.`
-          : "Device fingerprint enrolled. Tap Confirm with biometrics to verify."
+          ? `Fingerprint enrolled (${res.device_label}). Ready for automatic biometric check-in.`
+          : "Device fingerprint enrolled. Ready for automatic biometric check-in."
       )
     } catch (caught) {
       if (!mountedRef.current) return
       if (caught instanceof ApiError && caught.status === 401) {
         onSessionExpired()
         return
+      }
+      if (caught instanceof ApiError && caught.status === 409) {
+        try {
+          await onPasskeyChanged()
+        } catch (refreshCaught) {
+          if (!mountedRef.current) return
+          if (refreshCaught instanceof ApiError && refreshCaught.status === 401) {
+            onSessionExpired()
+            return
+          }
+        }
+        if (!mountedRef.current) return
       }
       setError(caught instanceof Error ? caught.message : "Unable to enroll device fingerprint.")
     } finally {
@@ -1121,6 +1166,16 @@ function Scanner({
       biometricRef.current = true
       setBiometricProof(proof)
       setBiometric(true)
+      setBiometricBusy(null)
+
+      const pendingToken = tokenRef.current.trim()
+      if (pendingToken && proximityRef.current) {
+        await submitToken(pendingToken)
+      } else if (!pendingToken) {
+        setBiometricNotice("Biometric verified — scan a QR code or enter a token to submit.")
+      } else {
+        setError("BLE classroom proximity is required before submitting.")
+      }
     } catch (caught) {
       if (!mountedRef.current) return
       if (caught instanceof ApiError && caught.status === 401) {
@@ -1145,15 +1200,23 @@ function Scanner({
     : cameraStatus === "starting"
       ? "STARTING REAR CAMERA…"
       : cameraStatus === "error"
-        ? "CAMERA UNAVAILABLE · USE TOKEN BELOW"
+        ? demoMode
+          ? "CAMERA UNAVAILABLE · USE DEMO BELOW"
+          : "CAMERA UNAVAILABLE · ENABLE CAMERA"
         : demoMode
           ? "CAMERA PREVIEW · SIMULATED"
-          : "ENTER SESSION TOKEN BELOW"
+          : token.trim()
+            ? "QR CODE CAPTURED"
+            : "TAP ENABLE CAMERA TO SCAN QR"
 
   return (
     <div className="page-view">
       <SectionHeading number="01" title="Classroom Check-In" />
-      <p className="page-description">Scan the classroom QR or enter the session token from your instructor.</p>
+      <p className="page-description">
+        {demoMode
+          ? "Scan the classroom QR or choose a demo scenario below."
+          : "Point your rear camera at the classroom QR code, then confirm biometrics."}
+      </p>
       <div
         className={`scanner-frame${cameraActive ? " is-scanning" : ""}${scannedFlash ? " is-scanned" : ""}`}
       >
@@ -1237,38 +1300,74 @@ function Scanner({
         </div>
       )}
 
-      <label className="field-label session-label" htmlFor="session-token">
-        SESSION TOKEN <span>REQUIRED</span>
-      </label>
-      <form
-        className="token-row"
-        onSubmit={(event) => {
-          event.preventDefault()
-          void submit()
-        }}
-      >
-        <input
-          className="text-input"
-          id="session-token"
-          value={token}
-          onChange={(event) => setToken(event.target.value)}
-          placeholder={demoMode ? "DEMO-SESSION-001" : "Paste or type session token"}
-        />
-        <button
-          className="verify-button"
-          type="submit"
-          disabled={loading || !readyToSubmit}
-          title={
-            !proximity
-              ? "BLE proximity required before submit"
-              : !biometric
-                ? "Biometric confirmation required before submit"
-                : undefined
-          }
-        >
-          {loading ? "Checking…" : "Verify"}
-        </button>
-      </form>
+      {demoMode ? (
+        <>
+          <label className="field-label session-label" htmlFor="session-token">
+            DEMO SCENARIO <span>DEMO</span>
+          </label>
+          <form
+            className="token-row"
+            onSubmit={(event) => {
+              event.preventDefault()
+              void submit()
+            }}
+          >
+            <input
+              className="text-input"
+              id="session-token"
+              type="text"
+              value={token}
+              onChange={(event) => setToken(event.target.value)}
+              placeholder="Select a demo scenario below"
+            />
+            <button
+              className="verify-button"
+              type="submit"
+              disabled={loading || !readyToSubmit}
+              title={
+                !proximity
+                  ? "BLE proximity required before submit"
+                  : !biometric
+                    ? "Biometric confirmation required before submit"
+                    : undefined
+              }
+            >
+              {loading ? "Checking…" : "Verify"}
+            </button>
+          </form>
+        </>
+      ) : token.trim() ? (
+        <div className="scanner-actions">
+          <span className="camera-status-pill scanning">QR captured · ready to verify</span>
+          <button
+            type="button"
+            className="camera-toggle-btn"
+            onClick={() => {
+              setToken("")
+              setScanNotice("")
+              setScannedFlash(false)
+              setBiometricNotice("")
+              setResult(null)
+              setError("")
+              void startCamera()
+            }}
+          >
+            <QrCode size={14} />
+            Scan Again
+          </button>
+          {readyToSubmit && !loading && (
+            <button
+              type="button"
+              className="verify-button"
+              onClick={() => {
+                void submit()
+              }}
+            >
+              Submit
+            </button>
+          )}
+        </div>
+      ) : null}
 
       {!demoMode && !biometricEnrolled && (
         <section className="enroll-banner" aria-label="Device fingerprint enrollment">
@@ -1563,7 +1662,7 @@ function Profile({
   onSessionExpired: () => void
   onSignOut: () => void
 }) {
-  const [busy, setBusy] = useState<"enroll" | number | null>(null)
+  const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState("")
   const [error, setError] = useState("")
   const classLabel = [student.branch, student.section].filter(Boolean).join("-")
@@ -1571,8 +1670,8 @@ function Profile({
   const biometricEnrolled = Boolean(student.biometric_enrolled || passkeys.length > 0)
 
   async function handleEnroll() {
-    if (busy !== null) return
-    setBusy("enroll")
+    if (busy) return
+    setBusy(true)
     setNotice("")
     setError("")
     try {
@@ -1584,29 +1683,19 @@ function Profile({
         onSessionExpired()
         return
       }
+      if (caught instanceof ApiError && caught.status === 409) {
+        try {
+          await onPasskeyChanged()
+        } catch (refreshCaught) {
+          if (refreshCaught instanceof ApiError && refreshCaught.status === 401) {
+            onSessionExpired()
+            return
+          }
+        }
+      }
       setError(caught instanceof Error ? caught.message : "Unable to enroll device fingerprint.")
     } finally {
-      setBusy(null)
-    }
-  }
-
-  async function handleRemove(passkeyId: number) {
-    if (busy !== null) return
-    setBusy(passkeyId)
-    setNotice("")
-    setError("")
-    try {
-      const response = await removeBiometricPasskey(passkeyId, accessToken, demoMode)
-      await onPasskeyChanged()
-      setNotice(response.message || "Biometric passkey removed.")
-    } catch (caught) {
-      if (caught instanceof ApiError && caught.status === 401) {
-        onSessionExpired()
-        return
-      }
-      setError(caught instanceof Error ? caught.message : "Unable to remove biometric passkey.")
-    } finally {
-      setBusy(null)
+      setBusy(false)
     }
   }
 
@@ -1655,7 +1744,7 @@ function Profile({
           )}
         </div>
       </section>
-      <section className="passkey-card" aria-label="Device fingerprint passkeys">
+      <section className="passkey-card" aria-label="Device fingerprint passkey">
         <div className="passkey-head">
           <div className="profile-setting-icon">
             <Fingerprint size={18} />
@@ -1665,59 +1754,73 @@ function Profile({
             <small>Confirm identity via WebAuthn biometrics</small>
           </div>
           <span className={`device-pill ${biometricEnrolled ? "ready" : "pending"}`}>
-            {biometricEnrolled ? "Enrolled" : "Not enrolled"}
+            {biometricEnrolled ? (
+              <>
+                <LockKeyhole size={10} /> Device Bound
+              </>
+            ) : (
+              "Not enrolled"
+            )}
           </span>
         </div>
 
-        {passkeys.length > 0 ? (
-          <ul className="passkey-list">
-            {passkeys.map((passkey) => (
-              <li className="passkey-item" key={passkey.passkey_id}>
+        {biometricEnrolled ? (
+          <>
+            {passkeys.length > 0 ? (
+              <ul className="passkey-list">
+                {passkeys.map((passkey) => (
+                  <li className="passkey-item" key={passkey.passkey_id}>
+                    <div className="passkey-item-info">
+                      <strong>{passkey.device_label || "Registered Device"}</strong>
+                      <small>
+                        {passkey.created_at ? `Bound ${passkey.created_at}` : "Active passkey"}
+                        {passkey.rp_id ? ` · ${passkey.rp_id}` : ""}
+                      </small>
+                    </div>
+                    <span className="passkey-bound-badge">
+                      <LockKeyhole size={11} />
+                      Locked
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <div className="passkey-item">
                 <div className="passkey-item-info">
-                  <strong>{passkey.device_label || "Registered Device"}</strong>
-                  <small>
-                    {passkey.created_at ? `Added ${passkey.created_at}` : "Active passkey"}
-                    {passkey.rp_id ? ` · ${passkey.rp_id}` : ""}
-                  </small>
+                  <strong>Registered Device</strong>
+                  <small>Active passkey bound to this account</small>
                 </div>
-                <button
-                  type="button"
-                  className="passkey-remove-btn"
-                  onClick={() => {
-                    void handleRemove(passkey.passkey_id)
-                  }}
-                  disabled={busy !== null}
-                  aria-label={`Remove ${passkey.device_label || "device"} passkey`}
-                >
-                  <Trash2 size={12} />
-                  {busy === passkey.passkey_id ? "Removing…" : "Remove"}
-                </button>
-              </li>
-            ))}
-          </ul>
+                <span className="passkey-bound-badge">
+                  <LockKeyhole size={11} />
+                  Locked
+                </span>
+              </div>
+            )}
+            <p className="passkey-lock-note">
+              <LockKeyhole size={13} />
+              <span>
+                Your fingerprint is locked to this device. Ask your faculty to reset it if you switch phones.
+              </span>
+            </p>
+          </>
         ) : (
-          <p className="passkey-empty">
-            {biometricEnrolled
-              ? "A biometric passkey is enrolled on your student account."
-              : "No fingerprint enrolled yet. Enroll this device to confirm classroom check-ins."}
-          </p>
+          <>
+            <p className="passkey-empty">
+              No fingerprint enrolled yet. Enroll this device to confirm classroom check-ins.
+            </p>
+            <button
+              type="button"
+              className="passkey-enroll-btn"
+              onClick={() => {
+                void handleEnroll()
+              }}
+              disabled={busy}
+            >
+              <Fingerprint size={15} />
+              {busy ? "Enrolling fingerprint…" : "Enroll Fingerprint"}
+            </button>
+          </>
         )}
-
-        <button
-          type="button"
-          className="passkey-enroll-btn"
-          onClick={() => {
-            void handleEnroll()
-          }}
-          disabled={busy !== null}
-        >
-          <Fingerprint size={15} />
-          {busy === "enroll"
-            ? "Enrolling fingerprint…"
-            : biometricEnrolled
-              ? "Add Another Fingerprint"
-              : "Enroll Fingerprint"}
-        </button>
 
         {notice && (
           <p className="passkey-feedback success" role="status">

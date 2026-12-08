@@ -18,10 +18,10 @@ import {
   ChevronRight,
   CircleHelp,
   Clock3,
-  Copy,
   Download,
   FileClock,
   Filter,
+  KeyRound,
   LayoutDashboard,
   LifeBuoy,
   Lock,
@@ -32,9 +32,11 @@ import {
   Plus,
   QrCode,
   Radio,
+  RotateCcw,
   Search,
   Settings2,
   ShieldCheck,
+  Smartphone,
   Sparkles,
   Users,
   Wifi,
@@ -45,6 +47,7 @@ import type {
   AttendanceSession,
   AttendanceStatus,
   FacultyProfile,
+  ResetPasskeyResult,
   SessionRecord,
   SessionStatus,
   Student,
@@ -65,6 +68,7 @@ import {
   mockHistory,
   mockStudents,
   overrideStudentAttendance,
+  resetStudentPasskey,
   setAccessToken,
   startSession,
 } from "@/lib/api"
@@ -162,6 +166,39 @@ function parseSessionTimestamp(startedAt: string, sessionDate?: string): number 
   return Number.isNaN(ms) ? null : ms
 }
 
+type ResetFeedback = { tone: "success" | "info" | "error"; text: string }
+
+function formatPasskeyResetFeedback(result: ResetPasskeyResult): ResetFeedback {
+  if (result.removed_count === 0) {
+    return {
+      tone: "info",
+      text: `No bound device passkey was found for ${result.enrollment_no}.`,
+    }
+  }
+  const countLabel = `${result.removed_count} device${result.removed_count === 1 ? "" : "s"} unbound`
+  return {
+    tone: "success",
+    text: `${result.message} (${result.enrollment_no} · ${countLabel})`,
+  }
+}
+
+function formatPasskeyResetError(err: unknown, enrollmentNo: string): string {
+  if (err instanceof ApiError) {
+    if (err.status === 403) {
+      return err.detail && !err.detail.startsWith("Request failed")
+        ? err.detail
+        : "Permission denied: you are not authorized to reset this student's bound device."
+    }
+    if (err.status === 404) {
+      return err.detail && !err.detail.startsWith("Request failed")
+        ? err.detail
+        : `No student or bound device found for enrollment "${enrollmentNo}".`
+    }
+    return err.detail || "Could not reset student device passkey."
+  }
+  return err instanceof Error ? err.message : "Could not reset student device passkey."
+}
+
 function StatusPill({ status }: { status: AttendanceStatus | SessionStatus }) {
   const variant =
     status === "PRESENT" || status === "OPEN"
@@ -234,6 +271,11 @@ function AttendanceTable({
   canOverride = false,
   overridingEnrollmentNo = null,
   onOverride,
+  resettingEnrollmentNo = null,
+  confirmResetEnrollmentNo = null,
+  onRequestResetDevice,
+  onConfirmResetDevice,
+  onCancelResetDevice,
 }: {
   students: Student[]
   filter: RosterFilter
@@ -241,6 +283,11 @@ function AttendanceTable({
   canOverride?: boolean
   overridingEnrollmentNo?: string | null
   onOverride?: (student: Student, nextStatus: AttendanceStatus) => void
+  resettingEnrollmentNo?: string | null
+  confirmResetEnrollmentNo?: string | null
+  onRequestResetDevice?: (student: Student) => void
+  onConfirmResetDevice?: (student: Student) => void
+  onCancelResetDevice?: () => void
 }) {
   const normalizedQuery = query.trim().toLowerCase()
   const visible = students.filter(
@@ -248,6 +295,7 @@ function AttendanceTable({
       (filter === "All" || student.status === filter) &&
       `${student.student_name} ${student.enrollment_no} ${student.roll_no}`.toLowerCase().includes(normalizedQuery),
   )
+  const hasActions = Boolean(onOverride || onRequestResetDevice)
 
   return (
     <div className="table-wrap">
@@ -260,7 +308,7 @@ function AttendanceTable({
             <th>LAB BATCH</th>
             <th>MARKED AT</th>
             <th>STATUS</th>
-            {onOverride && <th>OVERRIDE</th>}
+            {hasActions && <th>ACTIONS</th>}
           </tr>
         </thead>
         <tbody>
@@ -268,6 +316,9 @@ function AttendanceTable({
             const isPresent = student.status === "PRESENT"
             const nextStatus: AttendanceStatus = isPresent ? "ABSENT" : "PRESENT"
             const isBusy = overridingEnrollmentNo === student.enrollment_no
+            const isResetBusy = resettingEnrollmentNo === student.enrollment_no
+            const isConfirmingReset = confirmResetEnrollmentNo === student.enrollment_no
+            const anyRowBusy = Boolean(overridingEnrollmentNo) || Boolean(resettingEnrollmentNo)
             return (
               <tr key={student.enrollment_no}>
                 <td className="roll-number">{student.roll_no}</td>
@@ -285,16 +336,51 @@ function AttendanceTable({
                 <td>
                   <StatusPill status={student.status} />
                 </td>
-                {onOverride && (
+                {hasActions && (
                   <td>
-                    <button
-                      type="button"
-                      className={`override-btn ${isPresent ? "mark-absent" : "mark-present"}`}
-                      disabled={!canOverride || Boolean(overridingEnrollmentNo)}
-                      onClick={() => onOverride(student, nextStatus)}
-                    >
-                      {isBusy ? "Saving..." : isPresent ? "Mark Absent" : "Mark Present"}
-                    </button>
+                    <div className="roster-actions">
+                      {onOverride && (
+                        <button
+                          type="button"
+                          className={`override-btn ${isPresent ? "mark-absent" : "mark-present"}`}
+                          disabled={!canOverride || anyRowBusy}
+                          onClick={() => onOverride(student, nextStatus)}
+                        >
+                          {isBusy ? "Saving..." : isPresent ? "Mark Absent" : "Mark Present"}
+                        </button>
+                      )}
+                      {onRequestResetDevice &&
+                        (isConfirmingReset ? (
+                          <div className="reset-confirm-group" role="group" aria-label={`Confirm device reset for ${student.student_name}`}>
+                            <button
+                              type="button"
+                              className="reset-device-btn is-confirm"
+                              disabled={anyRowBusy}
+                              onClick={() => onConfirmResetDevice?.(student)}
+                            >
+                              {isResetBusy ? "Resetting..." : "Confirm Reset"}
+                            </button>
+                            <button
+                              type="button"
+                              className="reset-device-cancel"
+                              disabled={anyRowBusy}
+                              onClick={() => onCancelResetDevice?.()}
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            className="reset-device-btn"
+                            disabled={anyRowBusy}
+                            onClick={() => onRequestResetDevice(student)}
+                            title={`Reset bound phone passkey for ${student.enrollment_no}`}
+                          >
+                            {isResetBusy ? "Resetting..." : "Reset Device"}
+                          </button>
+                        ))}
+                    </div>
                   </td>
                 )}
               </tr>
@@ -302,7 +388,7 @@ function AttendanceTable({
           })}
           {visible.length === 0 && (
             <tr>
-              <td colSpan={onOverride ? 7 : 6} className="empty-row">
+              <td colSpan={hasActions ? 7 : 6} className="empty-row">
                 No students match this filter.
               </td>
             </tr>
@@ -343,13 +429,20 @@ export function AttendanceDashboard() {
   const [projector, setProjector] = useState(false)
   const [confirmClose, setConfirmClose] = useState(false)
   const [drawer, setDrawer] = useState<SessionRecord | null>(null)
-  const [copied, setCopied] = useState(false)
   const [elapsed, setElapsed] = useState(0)
   const [toast, setToast] = useState("")
   const [workspaceError, setWorkspaceError] = useState("")
   const [historyFilter, setHistoryFilter] = useState("All sessions")
   const [startingId, setStartingId] = useState<number | null>(null)
   const [overridingEnrollmentNo, setOverridingEnrollmentNo] = useState<string | null>(null)
+  const [resettingEnrollmentNo, setResettingEnrollmentNo] = useState<string | null>(null)
+  const [confirmResetEnrollmentNo, setConfirmResetEnrollmentNo] = useState<string | null>(null)
+  const [rosterResetFeedback, setRosterResetFeedback] = useState<ResetFeedback | null>(null)
+  const [manualResetEnrollmentNo, setManualResetEnrollmentNo] = useState("")
+  const [confirmManualReset, setConfirmManualReset] = useState(false)
+  const [manualResetPending, setManualResetPending] = useState(false)
+  const [manualResetFeedback, setManualResetFeedback] = useState<ResetFeedback | null>(null)
+  const [syncingSchedule, setSyncingSchedule] = useState(false)
   const qrContainerRef = useRef<HTMLDivElement | null>(null)
   const rosterSearchRef = useRef<HTMLInputElement | null>(null)
   const sessionRef = useRef<AttendanceSession | null>(null)
@@ -394,6 +487,14 @@ export function AttendanceDashboard() {
       setDrawer(null)
       setWorkspaceError("")
       setOverridingEnrollmentNo(null)
+      setResettingEnrollmentNo(null)
+      setConfirmResetEnrollmentNo(null)
+      setRosterResetFeedback(null)
+      setManualResetEnrollmentNo("")
+      setConfirmManualReset(false)
+      setManualResetPending(false)
+      setManualResetFeedback(null)
+      setSyncingSchedule(false)
       setTopSearch("")
       setHistorySearch("")
       setHistoryPage(1)
@@ -404,7 +505,7 @@ export function AttendanceDashboard() {
   )
 
   const loadWorkspace = useCallback(
-    async (mode: boolean, fallbackProfile?: FacultyProfile) => {
+    async (mode: boolean, fallbackProfile?: FacultyProfile): Promise<boolean> => {
       if (mode) {
         setWorkspaceError("")
         setFaculty(mockFacultyProfile)
@@ -412,7 +513,7 @@ export function AttendanceDashboard() {
         setHistoryList(mockHistory)
         setStudentCount(136)
         setStudents((prev) => (prev.length > 0 ? prev : []))
-        return
+        return true
       }
 
       const [profileRes, assignmentsRes, sessionsRes, countRes] = await Promise.allSettled([
@@ -427,7 +528,7 @@ export function AttendanceDashboard() {
       )
       if (unauthorized) {
         signOut("Session expired. Please sign in again.")
-        return
+        return false
       }
 
       const rejected = [
@@ -512,7 +613,7 @@ export function AttendanceDashboard() {
           } catch (err) {
             if (err instanceof ApiError && err.status === 401) {
               signOut("Session expired. Please sign in again.")
-              return
+              return false
             }
             const rosterError = err instanceof Error ? err.message : "Could not load active session roster"
             loadErrorMessage = loadErrorMessage ? `${loadErrorMessage} · ${rosterError}` : rosterError
@@ -528,7 +629,9 @@ export function AttendanceDashboard() {
       setWorkspaceError(loadErrorMessage)
       if (loadErrorMessage) {
         setToast(loadErrorMessage)
+        return false
       }
+      return true
     },
     [persistAuth, signOut],
   )
@@ -703,7 +806,7 @@ export function AttendanceDashboard() {
         historyFilter === "All sessions" ||
         (historyFilter === "This week" && !Number.isNaN(parsedDate.getTime()) && parsedDate.getTime() >= weekCutoff)
       const matchesSearch =
-        !q || `${row.subject_name} ${row.branch_section} ${row.session_id} ${row.session_token}`.toLowerCase().includes(q)
+        !q || `${row.subject_name} ${row.branch_section} ${row.session_id}`.toLowerCase().includes(q)
       return matchesTime && matchesSearch
     })
   }, [historyFilter, historyList, historySearch])
@@ -783,6 +886,12 @@ export function AttendanceDashboard() {
     setConfirmClose(false)
     setWorkspaceError("")
     setOverridingEnrollmentNo(null)
+    setResettingEnrollmentNo(null)
+    setConfirmResetEnrollmentNo(null)
+    setRosterResetFeedback(null)
+    setManualResetEnrollmentNo("")
+    setManualResetPending(false)
+    setManualResetFeedback(null)
     setHistoryPage(1)
     try {
       const result = await loginFaculty(mockFacultyProfile.email, "", true)
@@ -957,7 +1066,7 @@ export function AttendanceDashboard() {
       return
     }
 
-    const filename = `smart-presence-qr-${session.session_token}.png`
+    const filename = `smart-presence-qr-session-${session.session_id}.png`
 
     if (qrImageUrl) {
       const link = document.createElement("a")
@@ -1024,18 +1133,6 @@ export function AttendanceDashboard() {
     img.src = svgUrl
   }
 
-  async function copyToken() {
-    if (!session) return
-    try {
-      await navigator.clipboard.writeText(session.session_token)
-      setCopied(true)
-      setToast("Session token copied")
-    } catch {
-      setToast(`Session token: ${session.session_token}`)
-    }
-    window.setTimeout(() => setCopied(false), 1800)
-  }
-
   async function handleOverrideStudent(student: Student, nextStatus: AttendanceStatus) {
     if (!session || overridingEnrollmentNo) return
     setOverridingEnrollmentNo(student.enrollment_no)
@@ -1096,6 +1193,82 @@ export function AttendanceDashboard() {
     }
   }
 
+  async function handleConfirmResetStudentDevice(student: Student) {
+    if (resettingEnrollmentNo) return
+    setConfirmResetEnrollmentNo(null)
+    setResettingEnrollmentNo(student.enrollment_no)
+    setRosterResetFeedback(null)
+    try {
+      const result = await resetStudentPasskey(student.enrollment_no, demoMode)
+      const feedback = formatPasskeyResetFeedback(result)
+      setRosterResetFeedback(feedback)
+      setToast(feedback.text)
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        signOut("Session expired. Please sign in again.")
+        return
+      }
+      const errorText = formatPasskeyResetError(err, student.enrollment_no)
+      setRosterResetFeedback({ tone: "error", text: errorText })
+      setToast(errorText)
+    } finally {
+      setResettingEnrollmentNo(null)
+    }
+  }
+
+  async function handleManualPasskeyReset(event: FormEvent) {
+    event.preventDefault()
+    if (manualResetPending) return
+    const normalized = manualResetEnrollmentNo.trim()
+    if (!normalized) {
+      setConfirmManualReset(false)
+      const validationMsg = "Enter a student enrollment number first."
+      setManualResetFeedback({ tone: "error", text: validationMsg })
+      setToast(validationMsg)
+      return
+    }
+    if (!confirmManualReset) {
+      setManualResetFeedback(null)
+      setConfirmManualReset(true)
+      return
+    }
+    setConfirmManualReset(false)
+    setManualResetPending(true)
+    setManualResetFeedback(null)
+    try {
+      const result = await resetStudentPasskey(normalized, demoMode)
+      const feedback = formatPasskeyResetFeedback(result)
+      if (result.removed_count > 0) {
+        setManualResetEnrollmentNo("")
+      }
+      setManualResetFeedback(feedback)
+      setToast(feedback.text)
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        signOut("Session expired. Please sign in again.")
+        return
+      }
+      const errorText = formatPasskeyResetError(err, normalized)
+      setManualResetFeedback({ tone: "error", text: errorText })
+      setToast(errorText)
+    } finally {
+      setManualResetPending(false)
+    }
+  }
+
+  async function handleSyncSchedule() {
+    if (syncingSchedule) return
+    setSyncingSchedule(true)
+    try {
+      const ok = await loadWorkspace(demoMode, faculty)
+      if (ok) {
+        setToast("Schedule synced just now")
+      }
+    } finally {
+      setSyncingSchedule(false)
+    }
+  }
+
   function exportCsv() {
     const rows = [
       ["session_date", "subject_name", "branch_section", "lab_batch", "started_at", "closed_at", "present", "absent", "status"],
@@ -1147,7 +1320,6 @@ export function AttendanceDashboard() {
     const rows: string[][] = [
       ["Session Summary", ""],
       ["Session ID", String(record.session_id)],
-      ["Session Token", record.session_token],
       ["Date", record.session_date],
       ["Subject", record.subject_name],
       ["Class", record.branch_section],
@@ -1183,12 +1355,12 @@ export function AttendanceDashboard() {
     const url = URL.createObjectURL(blob)
     const link = document.createElement("a")
     link.href = url
-    link.download = `session-${record.session_token}.csv`
+    link.download = `session-${record.session_id}.csv`
     document.body.appendChild(link)
     link.click()
     link.remove()
     window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-    setToast(`Exported session report for ${record.session_token}`)
+    setToast(`Exported session report #${record.session_id}`)
   }
 
   function navigate(next: View) {
@@ -1546,7 +1718,7 @@ export function AttendanceDashboard() {
                     </span>
                     {session?.status === "OPEN" ? (
                       <>
-                        <span className="hero-token">{session.session_token}</span>
+                        <span className="hero-token">Session #{session.session_id} · Active</span>
                         <div className="hero-pass-actions">
                           <button
                             type="button"
@@ -1570,7 +1742,7 @@ export function AttendanceDashboard() {
                     ) : (
                       <>
                         <span className={`hero-token ${demoMode ? "" : "hero-token-empty"}`}>
-                          {demoMode ? "DEMO-SESSION-001" : "Start session to generate QR"}
+                          {demoMode ? "Ready for demo session" : "Start session to generate QR"}
                         </span>
                         <button
                           type="button"
@@ -1748,13 +1920,12 @@ export function AttendanceDashboard() {
                     <p>Classes assigned to you this semester</p>
                   </div>
                   <button
+                    type="button"
                     className="text-button"
-                    onClick={() => {
-                      void loadWorkspace(demoMode, faculty)
-                      setToast("Schedule synced just now")
-                    }}
+                    disabled={syncingSchedule}
+                    onClick={() => void handleSyncSchedule()}
                   >
-                    Sync schedule <ArrowRight size={15} />
+                    {syncingSchedule ? "Syncing..." : "Sync schedule"} <ArrowRight size={15} />
                   </button>
                 </div>
                 <div className="assignment-grid all-assignments">
@@ -1763,6 +1934,96 @@ export function AttendanceDashboard() {
                   ))}
                   {filteredAssignments.length === 0 && <p className="empty-inline">No assignments available.</p>}
                 </div>
+              </section>
+
+              <section className="section-block device-reset-card" aria-label="Reset Student Bound Device">
+                <div className="device-reset-header">
+                  <div className="device-reset-title">
+                    <span className="device-reset-icon">
+                      <Smartphone size={18} />
+                    </span>
+                    <div>
+                      <div className="panel-kicker">DEVICE MANAGEMENT</div>
+                      <h2>Reset Student Bound Device</h2>
+                      <p>Unbind a student&apos;s registered phone passkey by enrollment number—even before starting a session.</p>
+                    </div>
+                  </div>
+                </div>
+                <form className="device-reset-form" onSubmit={handleManualPasskeyReset}>
+                  <label className="device-reset-field">
+                    <KeyRound size={15} />
+                    <input
+                      type="text"
+                      value={manualResetEnrollmentNo}
+                      onChange={(event) => {
+                        setManualResetEnrollmentNo(event.target.value)
+                        if (confirmManualReset) setConfirmManualReset(false)
+                        if (manualResetFeedback) setManualResetFeedback(null)
+                      }}
+                      placeholder="Enrollment no. (e.g. TEST001)"
+                      aria-label="Student enrollment number"
+                      disabled={manualResetPending}
+                    />
+                  </label>
+                  {confirmManualReset ? (
+                    <div
+                      className="device-reset-confirm-group"
+                      role="group"
+                      aria-label={`Confirm passkey reset for ${manualResetEnrollmentNo.trim()}`}
+                    >
+                      <button
+                        type="submit"
+                        className="button-danger device-reset-confirm-btn"
+                        disabled={manualResetPending}
+                      >
+                        <RotateCcw size={14} />
+                        {manualResetPending ? "Resetting..." : "Confirm Reset"}
+                      </button>
+                      <button
+                        type="button"
+                        className="button-secondary device-reset-cancel-btn"
+                        disabled={manualResetPending}
+                        onClick={() => setConfirmManualReset(false)}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button type="submit" className="button-secondary device-reset-submit" disabled={manualResetPending}>
+                      <RotateCcw size={14} />
+                      {manualResetPending ? "Resetting..." : "Reset Passkey"}
+                    </button>
+                  )}
+                </form>
+                {manualResetFeedback && (
+                  <div
+                    className={`inline-feedback ${
+                      manualResetFeedback.tone === "error"
+                        ? "is-error"
+                        : manualResetFeedback.tone === "info"
+                          ? "is-info"
+                          : "is-success"
+                    }`}
+                    role={manualResetFeedback.tone === "error" ? "alert" : "status"}
+                  >
+                    {manualResetFeedback.tone === "error" ? (
+                      <AlertCircle size={15} />
+                    ) : manualResetFeedback.tone === "info" ? (
+                      <CircleHelp size={15} />
+                    ) : (
+                      <CheckCircle2 size={15} />
+                    )}
+                    <span>{manualResetFeedback.text}</span>
+                    <button
+                      type="button"
+                      className="icon-button"
+                      aria-label="Dismiss reset feedback"
+                      onClick={() => setManualResetFeedback(null)}
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                )}
               </section>
             </>
           )}
@@ -1810,7 +2071,18 @@ export function AttendanceDashboard() {
 
                       <div className="qr-center">
                         <div className="qr-frame" ref={view === "Live Session" ? qrContainerRef : undefined}>
-                          {qrImageUrl && session.status === "OPEN" ? (
+                          {session.status === "CLOSED" ? (
+                            <div
+                              className="qr-closed-placeholder"
+                              style={{ width: projector ? 248 : 210, height: projector ? 248 : 210 }}
+                              role="status"
+                              aria-label="QR Invalidated · Session Closed"
+                            >
+                              <Lock size={projector ? 34 : 28} />
+                              <strong>QR Invalidated · Session Closed</strong>
+                              <span>Students can no longer check in with this code.</span>
+                            </div>
+                          ) : qrImageUrl ? (
                             <img
                               src={qrImageUrl}
                               alt="Attendance Session QR Code"
@@ -1833,11 +2105,11 @@ export function AttendanceDashboard() {
                             </>
                           )}
                         </div>
-                        <div className="token-label">SESSION TOKEN</div>
-                        <button className="token-pill" onClick={copyToken}>
-                          <span>{session.session_token}</span>
-                          {copied ? <Check size={15} /> : <Copy size={15} />}
-                        </button>
+                        <div className="token-label">SESSION STATUS</div>
+                        <div className="token-pill">
+                          <span>Session #{session.session_id} · {session.status}</span>
+                          <ShieldCheck size={15} />
+                        </div>
                         {session.status === "OPEN" && (
                           <button type="button" className="button-secondary qr-download-btn" onClick={downloadQrPng}>
                             <Download size={14} />
@@ -1939,6 +2211,36 @@ export function AttendanceDashboard() {
                         </label>
                       </div>
 
+                      {rosterResetFeedback && (
+                        <div
+                          className={`inline-feedback roster-feedback ${
+                            rosterResetFeedback.tone === "error"
+                              ? "is-error"
+                              : rosterResetFeedback.tone === "info"
+                                ? "is-info"
+                                : "is-success"
+                          }`}
+                          role={rosterResetFeedback.tone === "error" ? "alert" : "status"}
+                        >
+                          {rosterResetFeedback.tone === "error" ? (
+                            <AlertCircle size={15} />
+                          ) : rosterResetFeedback.tone === "info" ? (
+                            <CircleHelp size={15} />
+                          ) : (
+                            <CheckCircle2 size={15} />
+                          )}
+                          <span>{rosterResetFeedback.text}</span>
+                          <button
+                            type="button"
+                            className="icon-button"
+                            aria-label="Dismiss device reset message"
+                            onClick={() => setRosterResetFeedback(null)}
+                          >
+                            <X size={13} />
+                          </button>
+                        </div>
+                      )}
+
                       <AttendanceTable
                         students={students}
                         filter={filter}
@@ -1946,6 +2248,14 @@ export function AttendanceDashboard() {
                         canOverride={Boolean(session)}
                         overridingEnrollmentNo={overridingEnrollmentNo}
                         onOverride={handleOverrideStudent}
+                        resettingEnrollmentNo={resettingEnrollmentNo}
+                        confirmResetEnrollmentNo={confirmResetEnrollmentNo}
+                        onRequestResetDevice={(student) => {
+                          setRosterResetFeedback(null)
+                          setConfirmResetEnrollmentNo(student.enrollment_no)
+                        }}
+                        onConfirmResetDevice={handleConfirmResetStudentDevice}
+                        onCancelResetDevice={() => setConfirmResetEnrollmentNo(null)}
                       />
 
                       {session.status === "OPEN" ? (
@@ -2263,7 +2573,7 @@ export function AttendanceDashboard() {
               <StatusPill status={drawer.status} />
               <h2 id="drawer-title">{drawer.subject_name}</h2>
               <p>
-                #{drawer.session_id} · {drawer.session_token}
+                Session #{drawer.session_id} · {formatDate(drawer.session_date)}
               </p>
               <div className="drawer-metric">
                 <div>

@@ -348,3 +348,31 @@ export async function getStudentCount(demoMode = isDemoMode) {
   if (demoMode) return { count: 136 }
   return request<{ count: number }>("/students/count")
 }
+
+export type ResetPasskeyResult = {
+  message: string
+  enrollment_no: string
+  removed_count: number
+}
+
+/**
+ * Resets a student's bound device passkey/fingerprint so they can register a new phone.
+ */
+export async function resetStudentPasskey(
+  enrollmentNo: string,
+  demoMode = isDemoMode,
+): Promise<ResetPasskeyResult> {
+  const normalized = enrollmentNo.trim()
+  if (demoMode) {
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    return {
+      message: "Device fingerprint reset successfully (Demo)",
+      enrollment_no: normalized,
+      removed_count: 1,
+    }
+  }
+  return request<ResetPasskeyResult>(
+    `/faculty/students/${encodeURIComponent(normalized)}/biometric/reset`,
+    { method: "POST" },
+  )
+}

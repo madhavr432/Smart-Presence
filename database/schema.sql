@@ -482,6 +482,9 @@ CREATE TABLE IF NOT EXISTS public.student_passkeys (
     created_at timestamptz NOT NULL DEFAULT NOW()
 );
 
+CREATE UNIQUE INDEX IF NOT EXISTS student_passkeys_one_per_student_rp_idx
+    ON public.student_passkeys (enrollment_no, rp_id);
+
 CREATE TABLE IF NOT EXISTS public.webauthn_challenges (
     challenge_id SERIAL PRIMARY KEY,
     enrollment_no character varying(20) NOT NULL REFERENCES public.students(enrollment_no) ON DELETE CASCADE,

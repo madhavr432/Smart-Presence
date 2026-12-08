@@ -154,6 +154,21 @@ def _ensure_webauthn_tables(db: psycopg.Connection) -> None:
             );
             """
         )
+        cursor.execute(
+            """
+            DELETE FROM public.student_passkeys a
+            USING public.student_passkeys b
+            WHERE a.passkey_id < b.passkey_id
+              AND a.enrollment_no = b.enrollment_no
+              AND a.rp_id = b.rp_id;
+            """
+        )
+        cursor.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS student_passkeys_one_per_student_rp_idx
+            ON public.student_passkeys (enrollment_no, rp_id);
+            """
+        )
         db.commit()
         _webauthn_tables_ready = True
     except Error:
@@ -960,7 +975,7 @@ def override_session_attendance(
             """
             SELECT enrollment_no, class_id, lab_batch
             FROM students
-            WHERE enrollment_no = %s;
+            WHERE LOWER(enrollment_no) = LOWER(%s);
             """,
             (enrollment_no,),
         )
@@ -1026,16 +1041,18 @@ def biometric_register_options(
 
         cursor.execute(
             """
-            SELECT credential_id
+            SELECT 1
             FROM student_passkeys
-            WHERE enrollment_no = %s AND rp_id = %s;
+            WHERE enrollment_no = %s AND rp_id = %s
+            LIMIT 1;
             """,
             (enrollment_no, rp_id),
         )
-        exclude_credentials = [
-            PublicKeyCredentialDescriptor(id=base64url_to_bytes(row[0]))
-            for row in cursor.fetchall()
-        ]
+        if cursor.fetchone() is not None:
+            raise HTTPException(
+                status_code=409,
+                detail="A device fingerprint is already bound to this account. Ask your faculty to reset your device if needed.",
+            )
 
         opts = webauthn.generate_registration_options(
             rp_id=rp_id,
@@ -1047,7 +1064,7 @@ def biometric_register_options(
                 authenticator_attachment=AuthenticatorAttachment.PLATFORM,
                 user_verification=UserVerificationRequirement.REQUIRED,
             ),
-            exclude_credentials=exclude_credentials,
+            exclude_credentials=[],
         )
         expires_at = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(
             minutes=5
@@ -1107,6 +1124,29 @@ def biometric_register_verify(
             error_status=400,
             error_detail="Invalid or expired biometric registration challenge",
         )
+        cursor.execute(
+            "SELECT 1 FROM students WHERE enrollment_no = %s FOR UPDATE;",
+            (enrollment_no,),
+        )
+        if cursor.fetchone() is None:
+            raise HTTPException(status_code=404, detail="Student not found")
+
+        cursor.execute(
+            """
+            SELECT 1
+            FROM student_passkeys
+            WHERE enrollment_no = %s AND rp_id = %s
+            LIMIT 1;
+            """,
+            (enrollment_no, rp_id),
+        )
+        if cursor.fetchone() is not None:
+            db.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail="A device fingerprint is already bound to this account. Ask your faculty to reset your device if needed.",
+            )
+
         try:
             verified = webauthn.verify_registration_response(
                 credential=body.credential,
@@ -1153,8 +1193,16 @@ def biometric_register_verify(
             "passkey_id": passkey_id,
             "device_label": clean_label,
         }
-    except UniqueViolation:
+    except UniqueViolation as exc:
         db.rollback()
+        if (
+            getattr(exc.diag, "constraint_name", None)
+            == "student_passkeys_one_per_student_rp_idx"
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="A device fingerprint is already bound to this account. Ask your faculty to reset your device if needed.",
+            )
         raise HTTPException(
             status_code=409,
             detail="This biometric passkey is already enrolled",
@@ -1173,28 +1221,76 @@ def biometric_register_verify(
 def delete_student_passkey(
     passkey_id: int,
     payload: dict[str, Any] = Depends(require_student),
+) -> dict[str, Any]:
+    """Reject student self-deletion of bound biometric passkeys."""
+    raise HTTPException(
+        status_code=403,
+        detail="Students cannot remove their bound device fingerprint. Contact faculty to reset your device.",
+    )
+
+
+@app.post("/faculty/students/{enrollment_no}/biometric/reset")
+def faculty_reset_student_biometric(
+    enrollment_no: str,
+    payload: dict[str, Any] = Depends(require_faculty),
     db: psycopg.Connection = Depends(get_db),
 ) -> dict[str, Any]:
-    """Remove an enrolled biometric passkey belonging to the authenticated student."""
+    """Allow assigned faculty to reset a student's bound biometric passkey and challenges."""
     _ensure_webauthn_tables(db)
-    enrollment_no = payload["enrollment_no"]
+    clean_enrollment = enrollment_no.strip()
+    if not clean_enrollment:
+        raise HTTPException(status_code=404, detail="Student not found")
+
+    faculty_id = payload["faculty_id"]
     cursor = db.cursor()
     try:
         cursor.execute(
             """
-            DELETE FROM student_passkeys
-            WHERE passkey_id = %s AND enrollment_no = %s
-            RETURNING passkey_id;
+            SELECT enrollment_no
+            FROM students
+            WHERE LOWER(enrollment_no) = LOWER(%s)
+            FOR UPDATE;
             """,
-            (passkey_id, enrollment_no),
+            (clean_enrollment,),
         )
-        deleted = cursor.fetchone()
-        if deleted is None:
-            raise HTTPException(status_code=404, detail="Passkey not found")
+        student_row = cursor.fetchone()
+        if student_row is None:
+            raise HTTPException(status_code=404, detail="Student not found")
+        canonical_enrollment_no = student_row[0]
+
+        cursor.execute(
+            """
+            SELECT 1
+            FROM teaching_assignment ta
+            JOIN students st
+              ON st.class_id = ta.class_id
+             AND (ta.lab_batch IS NULL OR st.lab_batch = ta.lab_batch)
+            WHERE ta.faculty_id = %s
+              AND st.enrollment_no = %s
+            LIMIT 1;
+            """,
+            (faculty_id, canonical_enrollment_no),
+        )
+        if cursor.fetchone() is None:
+            raise HTTPException(
+                status_code=403,
+                detail="You can only reset device fingerprints for students in your assigned classes.",
+            )
+
+        cursor.execute(
+            "DELETE FROM student_passkeys WHERE enrollment_no = %s;",
+            (canonical_enrollment_no,),
+        )
+        deleted_count = int(cursor.rowcount or 0)
+        cursor.execute(
+            "DELETE FROM webauthn_challenges WHERE enrollment_no = %s;",
+            (canonical_enrollment_no,),
+        )
         db.commit()
         return {
-            "message": "Biometric passkey removed",
-            "passkey_id": int(deleted[0]),
+            "message": "Device fingerprint reset successfully",
+            "enrollment_no": canonical_enrollment_no,
+            "removed_count": deleted_count,
         }
     except HTTPException:
         db.rollback()
@@ -1479,11 +1575,18 @@ def get_student_me(
 
 @app.get("/student/dashboard")
 def get_student_dashboard(
+    request: Request,
     payload: dict[str, Any] = Depends(require_student),
     db: psycopg.Connection = Depends(get_db),
 ) -> dict[str, Any]:
     _ensure_webauthn_tables(db)
     enrollment_no = payload["enrollment_no"]
+    rp_id: str | None = None
+    try:
+        _, rp_id = _resolve_webauthn_context(request)
+    except HTTPException:
+        rp_id = None
+
     cursor = db.cursor()
     try:
         cursor.execute(
@@ -1506,15 +1609,27 @@ def get_student_dashboard(
         if profile_row is None:
             raise HTTPException(status_code=404, detail="Student not found")
 
-        cursor.execute(
-            """
-            SELECT passkey_id, device_label, rp_id, created_at
-            FROM student_passkeys
-            WHERE enrollment_no = %s
-            ORDER BY created_at DESC, passkey_id DESC;
-            """,
-            (enrollment_no,),
-        )
+        if rp_id is not None:
+            cursor.execute(
+                """
+                SELECT passkey_id, device_label, rp_id, created_at
+                FROM student_passkeys
+                WHERE enrollment_no = %s
+                  AND rp_id = %s
+                ORDER BY created_at DESC, passkey_id DESC;
+                """,
+                (enrollment_no, rp_id),
+            )
+        else:
+            cursor.execute(
+                """
+                SELECT passkey_id, device_label, rp_id, created_at
+                FROM student_passkeys
+                WHERE enrollment_no = %s
+                ORDER BY created_at DESC, passkey_id DESC;
+                """,
+                (enrollment_no,),
+            )
         passkeys = [
             {
                 "passkey_id": int(pk_row[0]),

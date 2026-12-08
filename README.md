@@ -20,14 +20,13 @@ The project provides a **FastAPI** backend connected to a **PostgreSQL** databas
   - Automatic QR-code PNG generation and retrieval for active sessions
   - Students can view their dashboard (`active_sessions`, per-subject summaries, and attendance history) and mark themselves `PRESENT` using the session token, validated against their `class_id` and `lab_batch` (with duplicate submission protection)
   - Closing a session automatically marks remaining eligible students `ABSENT`, records `closed_at`, and deletes the temporary QR image
-- **Next.js Web Dashboards** (`frontend/faculty/` and `frontend/student/`) for faculty session management and student QR scanning/attendance tracking
+- **Next.js Web Dashboards** (`frontend/faculty/` and `frontend/student/`), including live rear-camera QR scanning (`jsqr`), PWA support, and **WebAuthn device fingerprint / Face ID verification** (`student_passkeys`, 1-device-per-student binding, and faculty-only passkey reset)
 
 ### Planned Features
 
 - React Native mobile application using Expo
-- Smartphone biometric authentication using supported device APIs
 - Bluetooth Low Energy (BLE) proximity verification
-- Attendance history and reports
+- Extended analytics & automated test suite
 - Improved session security (e.g., expiring/rotating QR tokens)
 
 *Feature availability depends on implementation and testing progress.*
@@ -45,6 +44,7 @@ The project provides a **FastAPI** backend connected to a **PostgreSQL** databas
 | `bcrypt` | Password hashing and verification |
 | `qrcode` / Pillow | Session QR-code image generation |
 | `python-dotenv` | Environment variable loading from `.env` |
+| `webauthn` / `@simplewebauthn/browser` | Server-verified WebAuthn platform biometric passkeys |
 | Next.js, React & Tailwind CSS | Faculty & Student web dashboards (`frontend/faculty/`, `frontend/student/`) |
 | React Native & Expo | Planned mobile application |
 | Bluetooth Low Energy (BLE) | Planned proximity verification |
@@ -83,6 +83,8 @@ Defined in `database/schema.sql`, the PostgreSQL schema includes:
 | `teaching_assignment` | Links faculty, classes, subjects, schedules, rooms, and optional `lab_batch` |
 | `attendance_session` | Session metadata (`session_id`, `assignment_id`, `session_token`, `session_date`, `started_at`, `closed_at`, `status`) |
 | `attendance` | Attendance records (`attendance_id`, `session_id`, `enrollment_no`, `status`, `marked_at`) |
+| `student_passkeys` | Bound WebAuthn device passkeys (`passkey_id`, `enrollment_no`, `credential_id`, `public_key`, `sign_count`, `rp_id`, `device_label`, `created_at`) |
+| `webauthn_challenges` | Short-lived single-use WebAuthn challenges (`challenge_id`, `enrollment_no`, `purpose`, `challenge`, `rp_id`, `origin`, `expires_at`, `used`) |
 
 ## 🔌 API Endpoints
 
@@ -103,7 +105,12 @@ All protected endpoints expect an `Authorization: Bearer <access_token>` header 
 | `GET` | `/attendance/sessions` | Faculty | Lists attendance sessions for the faculty member (optional `?status=OPEN\|CLOSED`) |
 | `GET` | `/attendance/session/{token}/roster` | Faculty | Returns session metadata and full student roster with attendance status |
 | `POST` | `/attendance/session/{token}/override` | Faculty | Manually sets or updates a student's attendance (`PRESENT`/`ABSENT`) for the session |
-| `POST` | `/student/attendance/mark` | Student | Marks the student `PRESENT` for an `OPEN` session matching their class/lab batch |
+| `POST` | `/faculty/students/{enrollment_no}/biometric/reset` | Faculty | Resets a student's bound device passkey so they can enroll a new device |
+| `POST` | `/student/biometric/register/options` | Student | Generates WebAuthn registration options (enforcing 1 bound passkey per site) |
+| `POST` | `/student/biometric/register/verify` | Student | Verifies WebAuthn registration and binds the device passkey |
+| `DELETE` | `/student/biometric/passkeys/{passkey_id}` | Student | Blocked (`403`) — students must request faculty reset to change devices |
+| `POST` | `/student/biometric/assert/options` | Student | Generates a single-use WebAuthn biometric assertion challenge before check-in |
+| `POST` | `/student/attendance/mark` | Student | Verifies biometric assertion and marks the student `PRESENT` for an eligible `OPEN` session |
 | `GET` | `/student/me` | Student | Returns the authenticated student's profile |
 | `GET` | `/student/dashboard` | Student | Returns student profile, overall summary, active sessions, subject breakdown, and history |
 
@@ -169,6 +176,10 @@ DB_PASSWORD=your_database_password
 # DATABASE_URL=postgresql://user:password@host:5432/smart_presence
 # APP_TIMEZONE=Asia/Kolkata
 # CORS_ORIGINS=http://localhost:3000,http://localhost:3001
+# CORS_ORIGIN_REGEX=^https://.*\.vercel\.app$
+# WEBAUTHN_ORIGIN=https://smart-presence-gwjf.vercel.app
+# WEBAUTHN_RP_ID=smart-presence-gwjf.vercel.app
+# REQUIRE_BIOMETRIC_ATTENDANCE=true
 ```
 
 Use your own local values and never commit `.env` to version control.
@@ -226,12 +237,12 @@ http://127.0.0.1:8000/docs
 - [x] QR-code attendance session workflow
 - [x] Web dashboards (Faculty & Student Next.js apps)
 - [x] Add `requirements.txt` / dependency lockfile
+- [x] Add smartphone biometric authentication (WebAuthn platform passkeys)
 - [ ] Complete end-to-end backend API verification & automated tests
 - [ ] Develop the React Native mobile application (Expo)
 - [ ] Connect the mobile application to the backend
 - [ ] Explore Bluetooth Low Energy (BLE) proximity verification
-- [ ] Add smartphone biometric authentication
-- [ ] Implement attendance history and reports
+- [x] Implement attendance history and reports
 - [ ] Test the complete system on Android devices
 
 ## 🤝 Contributing

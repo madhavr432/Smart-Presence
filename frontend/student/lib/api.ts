@@ -537,8 +537,14 @@ export async function enrollBiometricPasskey(
 ): Promise<EnrollBiometricResponse> {
   if (demoMode) {
     await new Promise((resolve) => setTimeout(resolve, 450))
+    if (demoPasskeys.length > 0) {
+      throw new ApiError(
+        "A device fingerprint is already bound to this account. Ask your faculty to reset it if you switch phones.",
+        409
+      )
+    }
     const label = deviceLabel?.trim() || "Demo Device"
-    const nextId = demoPasskeys.reduce((max, item) => Math.max(max, item.passkey_id), 0) + 1
+    const nextId = 1
     demoPasskeys.push({
       passkey_id: nextId,
       device_label: label,
@@ -567,7 +573,10 @@ export async function enrollBiometricPasskey(
 
   if (!optionsRes.ok || !optionsBody || typeof optionsBody !== "object") {
     throw new ApiError(
-      optionsDetail || "Unable to start device fingerprint enrollment.",
+      optionsDetail ||
+        (optionsRes.status === 409
+          ? "A device fingerprint is already bound to your account. Ask your faculty to reset it if you switch phones."
+          : "Unable to start device fingerprint enrollment."),
       optionsRes.status
     )
   }
@@ -605,7 +614,10 @@ export async function enrollBiometricPasskey(
 
   if (!verifyRes.ok) {
     throw new ApiError(
-      verifyDetail || "Unable to verify device fingerprint enrollment.",
+      verifyDetail ||
+        (verifyRes.status === 409
+          ? "A device fingerprint is already bound to your account. Ask your faculty to reset it if you switch phones."
+          : "Unable to verify device fingerprint enrollment."),
       verifyRes.status
     )
   }
@@ -626,39 +638,6 @@ export async function enrollBiometricPasskey(
         ? verified.device_label
         : resolvedLabel,
   }
-}
-
-export async function removeBiometricPasskey(
-  passkeyId: number,
-  accessToken: string,
-  demoMode: boolean
-): Promise<{ message: string }> {
-  if (demoMode) {
-    await new Promise((resolve) => setTimeout(resolve, 250))
-    const idx = demoPasskeys.findIndex((item) => item.passkey_id === passkeyId)
-    if (idx !== -1) {
-      demoPasskeys.splice(idx, 1)
-    }
-    return { message: "Biometric passkey removed (Demo)" }
-  }
-
-  const response = await fetch(`${API_BASE}/student/biometric/passkeys/${passkeyId}`, {
-    method: "DELETE",
-    headers: { Authorization: `Bearer ${accessToken}` },
-  })
-  const body = await parseJsonSafe(response)
-  const detail = extractErrorDetail(body)
-
-  if (!response.ok) {
-    throw new ApiError(detail || "Unable to remove biometric passkey.", response.status)
-  }
-
-  const message =
-    body && typeof body === "object" && typeof (body as { message?: unknown }).message === "string"
-      ? String((body as { message: string }).message)
-      : "Biometric passkey removed"
-
-  return { message }
 }
 
 export async function requestBiometricAssertion(
