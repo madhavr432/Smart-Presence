@@ -1,6 +1,6 @@
 "use client"
 
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from "react"
 import jsQR from "jsqr"
 import {
   Activity,
@@ -14,10 +14,13 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   CircleHelp,
   Clock3,
   Fingerprint,
   Home,
+  ImageUp,
+  KeyRound,
   LockKeyhole,
   MapPin,
   QrCode,
@@ -32,7 +35,9 @@ import { Button } from "@/components/ui/button"
 import {
   ApiError,
   BleUnsupportedError,
+  changeStudentPassword,
   enrollBiometricPasskey,
+  fetchSessionRequirements,
   fetchStudentDashboard,
   isAuthError,
   isPlatformBiometricAvailable,
@@ -48,6 +53,7 @@ import {
   type BleProof,
   type HistoryItem,
   type MarkResponse,
+  type SessionBleRequirements,
   type StudentDashboardData,
   type StudentPasskey,
   type StudentProfile,
@@ -751,6 +757,73 @@ function HomeDashboard({
   )
 }
 
+function buildSessionKey(
+  session: Pick<
+    ActiveSessionItem | SessionBleRequirements,
+    "session_id" | "ble_required" | "ble_strict" | "ble_beacon_name" | "ble_service_uuid"
+  > | null
+): string {
+  if (!session) return "none:0:0::"
+  return `${session.session_id ?? "none"}:${session.ble_required ? "1" : "0"}:${session.ble_strict ? "1" : "0"}:${session.ble_beacon_name ?? ""}:${session.ble_service_uuid ?? ""}`
+}
+
+async function decodeQrFromImageFile(file: File, canvas: HTMLCanvasElement): Promise<string | null> {
+  const ctx = canvas.getContext("2d", { willReadFrequently: true })
+  if (!ctx) return null
+
+  const scanDimension = (
+    source: CanvasImageSource,
+    srcWidth: number,
+    srcHeight: number,
+    maxDim: number
+  ): string | null => {
+    const scale = Math.max(srcWidth, srcHeight) > maxDim ? maxDim / Math.max(srcWidth, srcHeight) : 1
+    const width = Math.max(1, Math.round(srcWidth * scale))
+    const height = Math.max(1, Math.round(srcHeight * scale))
+    if (canvas.width !== width) canvas.width = width
+    if (canvas.height !== height) canvas.height = height
+    ctx.clearRect(0, 0, width, height)
+    ctx.drawImage(source, 0, 0, width, height)
+    const imageData = ctx.getImageData(0, 0, width, height)
+    const code = jsQR(imageData.data, width, height, { inversionAttempts: "attemptBoth" })
+    return code?.data.trim() || null
+  }
+
+  if (typeof createImageBitmap === "function") {
+    const bitmap = await createImageBitmap(file)
+    try {
+      const firstPass = scanDimension(bitmap, bitmap.width, bitmap.height, 1024)
+      if (firstPass) return firstPass
+      if (Math.max(bitmap.width, bitmap.height) > 1024) {
+        const secondPass = scanDimension(bitmap, bitmap.width, bitmap.height, 1600)
+        if (secondPass) return secondPass
+      }
+      return scanDimension(bitmap, bitmap.width, bitmap.height, 640)
+    } finally {
+      bitmap.close()
+    }
+  }
+
+  const objectUrl = URL.createObjectURL(file)
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image()
+      el.onload = () => resolve(el)
+      el.onerror = () => reject(new Error("Could not read image"))
+      el.src = objectUrl
+    })
+    const firstPass = scanDimension(img, img.naturalWidth, img.naturalHeight, 1024)
+    if (firstPass) return firstPass
+    if (Math.max(img.naturalWidth, img.naturalHeight) > 1024) {
+      const secondPass = scanDimension(img, img.naturalWidth, img.naturalHeight, 1600)
+      if (secondPass) return secondPass
+    }
+    return scanDimension(img, img.naturalWidth, img.naturalHeight, 640)
+  } finally {
+    URL.revokeObjectURL(objectUrl)
+  }
+}
+
 function Scanner({
   accessToken,
   demoMode,
@@ -768,11 +841,16 @@ function Scanner({
   onAttendanceMarked: () => Promise<void>
   onSessionExpired: () => void
 }) {
-  const bleRequired = Boolean(activeSession?.ble_required)
-  const bleStrict = Boolean(activeSession?.ble_strict)
-  const expectedBeaconName = activeSession?.ble_beacon_name ?? null
-  const expectedServiceUuid = activeSession?.ble_service_uuid ?? null
-  const sessionKey = `${activeSession?.session_id ?? "none"}:${bleRequired ? "1" : "0"}`
+  const [scannedRequirements, setScannedRequirements] = useState<SessionBleRequirements | null>(null)
+  const [requirementsLoading, setRequirementsLoading] = useState(false)
+  const [photoDecoding, setPhotoDecoding] = useState(false)
+
+  const effectiveSession = scannedRequirements ?? activeSession
+  const bleRequired = Boolean(effectiveSession?.ble_required)
+  const bleStrict = Boolean(effectiveSession?.ble_strict)
+  const expectedBeaconName = effectiveSession?.ble_beacon_name ?? null
+  const expectedServiceUuid = effectiveSession?.ble_service_uuid ?? null
+  const sessionKey = buildSessionKey(effectiveSession)
 
   const [token, setToken] = useState(demoMode ? "DEMO-SESSION-001" : "")
   const [proximity, setProximity] = useState(!bleRequired)
@@ -798,6 +876,7 @@ function Scanner({
 
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
+  const photoInputRef = useRef<HTMLInputElement | null>(null)
   const streamRef = useRef<MediaStream | null>(null)
   const rafRef = useRef<number | null>(null)
   const mountedRef = useRef(true)
@@ -805,6 +884,8 @@ function Scanner({
   const flashTimeoutRef = useRef<number | null>(null)
   const lastScanAtRef = useRef(0)
   const tokenRef = useRef(token)
+  const scannedRequirementsRef = useRef<SessionBleRequirements | null>(scannedRequirements)
+  const requirementsLoadingRef = useRef(requirementsLoading)
   const proximityRef = useRef(proximity)
   const bleProofRef = useRef<BleProof | null>(bleProof)
   const biometricRef = useRef(biometric)
@@ -814,6 +895,14 @@ function Scanner({
   useEffect(() => {
     tokenRef.current = token
   }, [token])
+
+  useEffect(() => {
+    scannedRequirementsRef.current = scannedRequirements
+  }, [scannedRequirements])
+
+  useEffect(() => {
+    requirementsLoadingRef.current = requirementsLoading
+  }, [requirementsLoading])
 
   useEffect(() => {
     proximityRef.current = proximity
@@ -878,7 +967,12 @@ function Scanner({
   }, [bleRequired])
 
   const readyToSubmit =
-    Boolean(token.trim()) && proximity && biometric && (demoMode || Boolean(biometricProof))
+    Boolean(token.trim()) &&
+    !requirementsLoading &&
+    !scannedRequirements?.already_marked &&
+    proximity &&
+    biometric &&
+    (demoMode || Boolean(biometricProof))
 
   const stopCamera = useCallback((nextStatus: "idle" | "error" = "idle") => {
     requestIdRef.current += 1
@@ -903,6 +997,12 @@ function Scanner({
     async (rawToken: string) => {
       const trimmed = rawToken.trim()
       if (!trimmed) return
+      if (requirementsLoadingRef.current) return
+      if (scannedRequirementsRef.current?.already_marked) {
+        setScanNotice("")
+        setResult({ status: 409, message: "Attendance already marked for this session" })
+        return
+      }
       if (!proximityRef.current) {
         setScanNotice("")
         setError("BLE classroom proximity is required before submitting.")
@@ -968,6 +1068,106 @@ function Scanner({
       onPasskeyChanged,
       onSessionExpired,
     ]
+  )
+
+  const handleDecodedToken = useCallback(
+    async (decoded: string) => {
+      const trimmed = decoded.trim()
+      if (!trimmed) return
+
+      tokenRef.current = trimmed
+      setToken(trimmed)
+      setError("")
+      setResult(null)
+      setCameraError("")
+      setBleUnsupportedReason("")
+      setBiometricNotice("")
+      setScannedFlash(true)
+      if (flashTimeoutRef.current !== null) {
+        window.clearTimeout(flashTimeoutRef.current)
+      }
+      flashTimeoutRef.current = window.setTimeout(() => {
+        if (mountedRef.current) {
+          setScannedFlash(false)
+        }
+      }, 1600)
+
+      if (demoMode) {
+        if (proximityRef.current && biometricRef.current) {
+          setScanNotice("QR scanned — submitting attendance…")
+          void submitToken(trimmed)
+        } else if (!proximityRef.current) {
+          setScanNotice(
+            biometricRef.current
+              ? "QR scanned — scan BLE classroom beacon below to verify automatically"
+              : "QR scanned — scan BLE beacon and confirm biometrics to mark attendance"
+          )
+        } else {
+          setScanNotice("QR scanned — confirm biometrics below to verify automatically")
+        }
+        return
+      }
+
+      requirementsLoadingRef.current = true
+      setRequirementsLoading(true)
+      setScanNotice("QR scanned — checking session requirements…")
+      try {
+        const reqs = await fetchSessionRequirements(trimmed, accessToken, false)
+        if (!mountedRef.current || tokenRef.current.trim() !== trimmed) return
+
+        scannedRequirementsRef.current = reqs
+        setScannedRequirements(reqs)
+
+        const nextSessionKey = buildSessionKey(reqs)
+        if (prevSessionKeyRef.current !== nextSessionKey) {
+          prevSessionKeyRef.current = nextSessionKey
+          bleProofRef.current = null
+          setBleProof(null)
+          const nextProximity = !reqs.ble_required
+          proximityRef.current = nextProximity
+          setProximity(nextProximity)
+          setBleNotice("")
+          setBleUnsupportedReason("")
+        }
+
+        if (reqs.already_marked) {
+          setScanNotice("")
+          setResult({ status: 409, message: "Attendance already marked for this session" })
+          return
+        }
+
+        if (proximityRef.current && biometricRef.current && biometricProofRef.current) {
+          setScanNotice("QR scanned — submitting attendance…")
+          requirementsLoadingRef.current = false
+          setRequirementsLoading(false)
+          await submitToken(trimmed)
+        } else if (!proximityRef.current) {
+          setScanNotice(
+            biometricRef.current
+              ? "QR scanned — scan BLE classroom beacon below to verify automatically"
+              : "QR scanned — scan BLE beacon and confirm biometrics to mark attendance"
+          )
+        } else {
+          setScanNotice("QR scanned — confirm biometrics below to verify automatically")
+        }
+      } catch (caught) {
+        if (!mountedRef.current || tokenRef.current.trim() !== trimmed) return
+        if (caught instanceof ApiError && caught.status === 401) {
+          onSessionExpired()
+          return
+        }
+        scannedRequirementsRef.current = null
+        setScannedRequirements(null)
+        setScanNotice("")
+        setError(caught instanceof Error ? caught.message : "Unable to verify QR session requirements.")
+      } finally {
+        if (mountedRef.current) {
+          requirementsLoadingRef.current = false
+          setRequirementsLoading(false)
+        }
+      }
+    },
+    [accessToken, demoMode, onSessionExpired, submitToken]
   )
 
   const startCamera = useCallback(async () => {
@@ -1074,32 +1274,8 @@ function Scanner({
             const code = jsQR(imageData.data, width, height, { inversionAttempts: "attemptBoth" })
             const decoded = code?.data.trim()
             if (decoded) {
-              setToken(decoded)
-              setError("")
-              setResult(null)
               stopCamera("idle")
-              setScannedFlash(true)
-              if (flashTimeoutRef.current !== null) {
-                window.clearTimeout(flashTimeoutRef.current)
-              }
-              flashTimeoutRef.current = window.setTimeout(() => {
-                if (mountedRef.current) {
-                  setScannedFlash(false)
-                }
-              }, 1600)
-
-              if (proximityRef.current && biometricRef.current && (demoMode || biometricProofRef.current)) {
-                setScanNotice("QR scanned — submitting attendance…")
-                void submitToken(decoded)
-              } else if (!proximityRef.current) {
-                setScanNotice(
-                  biometricRef.current
-                    ? "QR scanned — scan BLE classroom beacon below to verify automatically"
-                    : "QR scanned — scan BLE beacon and confirm biometrics to mark attendance"
-                )
-              } else {
-                setScanNotice("QR scanned — confirm biometrics below to verify automatically")
-              }
+              void handleDecodedToken(decoded)
               return
             }
           }
@@ -1131,7 +1307,7 @@ function Scanner({
         )
       }
     }
-  }, [demoMode, stopCamera, submitToken])
+  }, [demoMode, handleDecodedToken, stopCamera])
 
   useEffect(() => {
     mountedRef.current = true
@@ -1169,7 +1345,13 @@ function Scanner({
       setBleNotice(`Verified BLE beacon: ${proof.device_name || "BLE Classroom Beacon"}${rssiLabel}`)
 
       const pendingToken = tokenRef.current.trim()
-      if (pendingToken && biometricRef.current && (demoMode || biometricProofRef.current)) {
+      if (
+        pendingToken &&
+        !requirementsLoadingRef.current &&
+        !scannedRequirementsRef.current?.already_marked &&
+        biometricRef.current &&
+        (demoMode || biometricProofRef.current)
+      ) {
         setBleBusy(false)
         await submitToken(pendingToken)
         return
@@ -1240,7 +1422,13 @@ function Scanner({
     setBleNotice("Web Bluetooth unavailable on this browser — using fallback")
 
     const pendingToken = tokenRef.current.trim()
-    if (pendingToken && biometricRef.current && (demoMode || biometricProofRef.current)) {
+    if (
+      pendingToken &&
+      !requirementsLoadingRef.current &&
+      !scannedRequirementsRef.current?.already_marked &&
+      biometricRef.current &&
+      (demoMode || biometricProofRef.current)
+    ) {
       void submitToken(pendingToken)
     }
   }
@@ -1257,7 +1445,12 @@ function Scanner({
       if (!mountedRef.current) return
 
       const pendingToken = tokenRef.current.trim()
-      if (pendingToken && proximityRef.current) {
+      if (
+        pendingToken &&
+        !requirementsLoadingRef.current &&
+        !scannedRequirementsRef.current?.already_marked &&
+        proximityRef.current
+      ) {
         setBiometricBusy("verifying")
         try {
           const proof = await requestBiometricAssertion(accessToken, demoMode)
@@ -1335,8 +1528,15 @@ function Scanner({
       setBiometricBusy(null)
 
       const pendingToken = tokenRef.current.trim()
-      if (pendingToken && proximityRef.current) {
+      if (
+        pendingToken &&
+        !requirementsLoadingRef.current &&
+        !scannedRequirementsRef.current?.already_marked &&
+        proximityRef.current
+      ) {
         await submitToken(pendingToken)
+      } else if (scannedRequirementsRef.current?.already_marked) {
+        setResult({ status: 409, message: "Attendance already marked for this session" })
       } else if (!pendingToken) {
         setBiometricNotice("Biometric verified — scan a QR code or enter a token to submit.")
       } else {
@@ -1353,6 +1553,43 @@ function Scanner({
     } finally {
       if (mountedRef.current) {
         setBiometricBusy(null)
+      }
+    }
+  }
+
+  async function handlePhotoUpload(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0]
+    event.target.value = ""
+    if (!file || photoDecoding || loading) return
+
+    const canvas = canvasRef.current
+    if (!canvas) {
+      setError("QR photo decoder is not ready. Please try again.")
+      return
+    }
+
+    setPhotoDecoding(true)
+    setError("")
+    setResult(null)
+    setCameraError("")
+    setScanNotice("Decoding QR from photo…")
+    try {
+      const decoded = await decodeQrFromImageFile(file, canvas)
+      if (!mountedRef.current) return
+      if (!decoded) {
+        setScanNotice("")
+        setError("No QR code found in that photo. Make sure the classroom QR code is clear and well-lit, then try again.")
+        return
+      }
+      stopCamera("idle")
+      await handleDecodedToken(decoded)
+    } catch {
+      if (!mountedRef.current) return
+      setScanNotice("")
+      setError("Could not read that image file. Please take another photo of the QR code.")
+    } finally {
+      if (mountedRef.current) {
+        setPhotoDecoding(false)
       }
     }
   }
@@ -1422,23 +1659,47 @@ function Scanner({
       </div>
 
       <div className="scanner-actions">
-        {cameraActive || cameraStatus === "starting" ? (
-          <button type="button" className="camera-toggle-btn active" onClick={() => stopCamera("idle")}>
-            <CameraOff size={14} />
-            Stop Camera
-          </button>
-        ) : (
+        <div className="scanner-action-group">
+          {cameraActive || cameraStatus === "starting" ? (
+            <button type="button" className="camera-toggle-btn active" onClick={() => stopCamera("idle")}>
+              <CameraOff size={14} />
+              Stop Camera
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="camera-toggle-btn"
+              onClick={() => {
+                void startCamera()
+              }}
+            >
+              <Camera size={14} />
+              Enable Camera
+            </button>
+          )}
           <button
             type="button"
             className="camera-toggle-btn"
             onClick={() => {
-              void startCamera()
+              photoInputRef.current?.click()
             }}
+            disabled={photoDecoding || loading}
           >
-            <Camera size={14} />
-            Enable Camera
+            <ImageUp size={14} />
+            {photoDecoding ? "Decoding…" : "Scan from Photo"}
           </button>
-        )}
+          <input
+            ref={photoInputRef}
+            type="file"
+            accept="image/*"
+            capture="environment"
+            className="sr-only"
+            aria-label="Upload or take a photo of the classroom QR code"
+            onChange={(event) => {
+              void handlePhotoUpload(event)
+            }}
+          />
+        </div>
         <span className={`camera-status-pill ${cameraStatus}`}>
           {cameraStatus === "scanning"
             ? "Rear camera active"
@@ -1504,12 +1765,25 @@ function Scanner({
         </>
       ) : token.trim() ? (
         <div className="scanner-actions">
-          <span className="camera-status-pill scanning">QR captured · ready to verify</span>
+          <span className="camera-status-pill scanning">
+            {requirementsLoading
+              ? "Checking session…"
+              : scannedRequirements?.already_marked
+                ? `${scannedRequirements.subject_id || "Session"} · already marked`
+                : scannedRequirements
+                  ? `${scannedRequirements.subject_id || "QR"} · ready to verify`
+                  : "QR captured · ready to verify"}
+          </span>
           <button
             type="button"
             className="camera-toggle-btn"
             onClick={() => {
+              tokenRef.current = ""
               setToken("")
+              scannedRequirementsRef.current = null
+              setScannedRequirements(null)
+              requirementsLoadingRef.current = false
+              setRequirementsLoading(false)
               setScanNotice("")
               setScannedFlash(false)
               setBiometricNotice("")
@@ -1939,6 +2213,13 @@ function Profile({
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState("")
   const [error, setError] = useState("")
+  const [passwordOpen, setPasswordOpen] = useState(false)
+  const [currentPassword, setCurrentPassword] = useState("")
+  const [newPassword, setNewPassword] = useState("")
+  const [confirmPassword, setConfirmPassword] = useState("")
+  const [passwordBusy, setPasswordBusy] = useState(false)
+  const [passwordNotice, setPasswordNotice] = useState("")
+  const [passwordError, setPasswordError] = useState("")
   const classLabel = [student.branch, student.section].filter(Boolean).join("-")
   const passkeys: StudentPasskey[] = student.passkeys ?? []
   const biometricEnrolled = Boolean(student.biometric_enrolled || passkeys.length > 0)
@@ -1970,6 +2251,51 @@ function Profile({
       setError(caught instanceof Error ? caught.message : "Unable to enroll device fingerprint.")
     } finally {
       setBusy(false)
+    }
+  }
+
+  async function handleChangePassword(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (passwordBusy) return
+    setPasswordNotice("")
+    setPasswordError("")
+
+    if (!currentPassword) {
+      setPasswordError("Enter your current password.")
+      return
+    }
+    if (newPassword.length < 8) {
+      setPasswordError("New password must be at least 8 characters.")
+      return
+    }
+    if (newPassword !== confirmPassword) {
+      setPasswordError("New password and confirmation do not match.")
+      return
+    }
+    if (newPassword === currentPassword) {
+      setPasswordError("New password must be different from your current password.")
+      return
+    }
+
+    setPasswordBusy(true)
+    try {
+      const response = await changeStudentPassword(currentPassword, newPassword, accessToken, demoMode)
+      setCurrentPassword("")
+      setNewPassword("")
+      setConfirmPassword("")
+      setPasswordNotice(response.message)
+    } catch (caught) {
+      if (
+        caught instanceof ApiError &&
+        caught.status === 401 &&
+        !/current\s*password|incorrect|invalid password/i.test(caught.message)
+      ) {
+        onSessionExpired()
+        return
+      }
+      setPasswordError(caught instanceof Error ? caught.message : "Unable to update password.")
+    } finally {
+      setPasswordBusy(false)
     }
   }
 
@@ -2106,6 +2432,101 @@ function Profile({
           <p className="passkey-feedback error" role="alert">
             <X size={13} />
             <span>{error}</span>
+          </p>
+        )}
+      </section>
+      <section className="passkey-card password-card" aria-label="Change password">
+        <button
+          type="button"
+          className="password-toggle-head"
+          aria-expanded={passwordOpen}
+          onClick={() => {
+            setPasswordOpen((open) => !open)
+            setPasswordNotice("")
+            setPasswordError("")
+          }}
+        >
+          <span className="profile-setting-icon password-icon">
+            <KeyRound size={17} />
+          </span>
+          <span className="profile-setting-copy">
+            <strong>Change Password</strong>
+            <small>Update your student portal password</small>
+          </span>
+          <span className="password-chevron">
+            {passwordOpen ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+          </span>
+        </button>
+
+        {passwordOpen && (
+          <form className="password-form" onSubmit={handleChangePassword} noValidate>
+            <div>
+              <label className="field-label" htmlFor="current-password">
+                CURRENT PASSWORD <span>REQUIRED</span>
+              </label>
+              <input
+                className="text-input"
+                id="current-password"
+                type="password"
+                autoComplete="current-password"
+                value={currentPassword}
+                onChange={(event) => setCurrentPassword(event.target.value)}
+                placeholder="Enter current password"
+                disabled={passwordBusy}
+                required
+              />
+            </div>
+            <div>
+              <label className="field-label" htmlFor="new-password">
+                NEW PASSWORD <span>MIN 8 CHARS</span>
+              </label>
+              <input
+                className="text-input"
+                id="new-password"
+                type="password"
+                autoComplete="new-password"
+                minLength={8}
+                value={newPassword}
+                onChange={(event) => setNewPassword(event.target.value)}
+                placeholder="At least 8 characters"
+                disabled={passwordBusy}
+                required
+              />
+            </div>
+            <div>
+              <label className="field-label" htmlFor="confirm-password">
+                CONFIRM PASSWORD <span>MATCH</span>
+              </label>
+              <input
+                className="text-input"
+                id="confirm-password"
+                type="password"
+                autoComplete="new-password"
+                minLength={8}
+                value={confirmPassword}
+                onChange={(event) => setConfirmPassword(event.target.value)}
+                placeholder="Re-enter new password"
+                disabled={passwordBusy}
+                required
+              />
+            </div>
+            <button type="submit" className="passkey-enroll-btn" disabled={passwordBusy}>
+              <KeyRound size={15} />
+              {passwordBusy ? "Updating password…" : "Update Password"}
+            </button>
+          </form>
+        )}
+
+        {passwordNotice && (
+          <p className="passkey-feedback success" role="status">
+            <Check size={13} />
+            <span>{passwordNotice}</span>
+          </p>
+        )}
+        {passwordError && (
+          <p className="passkey-feedback error" role="alert">
+            <X size={13} />
+            <span>{passwordError}</span>
           </p>
         )}
       </section>

@@ -78,10 +78,18 @@ interface WebBluetoothAdvertisingEvent extends Event {
   readonly rssi?: number
 }
 
+interface WebBluetoothGattCharacteristic {
+  readValue?: () => Promise<DataView>
+}
+
+interface WebBluetoothGattService {
+  getCharacteristic(characteristic: string): Promise<WebBluetoothGattCharacteristic>
+}
+
 interface WebBluetoothGattServer {
   readonly connected?: boolean
   connect(): Promise<WebBluetoothGattServer>
-  getPrimaryService(service: string): Promise<unknown>
+  getPrimaryService(service: string): Promise<WebBluetoothGattService>
   disconnect(): void
 }
 
@@ -149,6 +157,19 @@ export interface ActiveSessionItem {
   ble_strict?: boolean
   ble_beacon_name?: string | null
   ble_service_uuid?: string | null
+}
+
+export interface SessionBleRequirements {
+  session_id: string | number
+  subject_id: string
+  subject_name: string
+  room_no: string
+  lab_batch: string | null
+  ble_required: boolean
+  ble_strict: boolean
+  ble_beacon_name: string | null
+  ble_service_uuid: string | null
+  already_marked: boolean
 }
 
 export interface HistoryItem {
@@ -816,6 +837,122 @@ async function readBleRssi(device: WebBluetoothDevice): Promise<number | undefin
   })
 }
 
+const BLE_BEACON_CHAR_UUID = "9f3a0002-7b4c-4d2e-9a10-5c8e00101001"
+
+export async function fetchSessionRequirements(
+  token: string,
+  accessToken: string,
+  demoMode: boolean
+): Promise<SessionBleRequirements> {
+  if (demoMode) {
+    return {
+      session_id: demoActiveSession.session_id,
+      subject_id: demoActiveSession.subject_id,
+      subject_name: demoActiveSession.subject_name,
+      room_no: demoActiveSession.room_no,
+      lab_batch: demoActiveSession.lab_batch ?? null,
+      ble_required: Boolean(demoActiveSession.ble_required),
+      ble_strict: Boolean(demoActiveSession.ble_strict),
+      ble_beacon_name: demoActiveSession.ble_beacon_name ?? null,
+      ble_service_uuid: demoActiveSession.ble_service_uuid ?? null,
+      already_marked: token === "ALREADY-MARKED",
+    }
+  }
+
+  const response = await fetch(
+    `${API_BASE}/student/session/requirements?token=${encodeURIComponent(token)}`,
+    {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    }
+  )
+
+  const body = await parseJsonSafe(response)
+  const detail = extractErrorDetail(body)
+
+  if (response.status === 401) {
+    throw new ApiError(
+      detail || "Unauthorized — your session has expired. Please sign in again.",
+      401
+    )
+  }
+
+  if (!response.ok || !body || typeof body !== "object" || Array.isArray(body)) {
+    throw new ApiError(detail || "Unable to verify session requirements.", response.status)
+  }
+
+  const raw = body as Partial<SessionBleRequirements>
+  return {
+    session_id: raw.session_id ?? "",
+    subject_id: typeof raw.subject_id === "string" ? raw.subject_id : "",
+    subject_name: typeof raw.subject_name === "string" ? raw.subject_name : "",
+    room_no: typeof raw.room_no === "string" ? raw.room_no : "",
+    lab_batch: typeof raw.lab_batch === "string" && raw.lab_batch.trim() ? raw.lab_batch.trim() : null,
+    ble_required: Boolean(raw.ble_required),
+    ble_strict: Boolean(raw.ble_strict),
+    ble_beacon_name:
+      typeof raw.ble_beacon_name === "string" && raw.ble_beacon_name.trim()
+        ? raw.ble_beacon_name.trim()
+        : null,
+    ble_service_uuid:
+      typeof raw.ble_service_uuid === "string" && raw.ble_service_uuid.trim()
+        ? raw.ble_service_uuid.trim()
+        : null,
+    already_marked: Boolean(raw.already_marked),
+  }
+}
+
+export async function changeStudentPassword(
+  currentPassword: string,
+  newPassword: string,
+  accessToken: string,
+  demoMode: boolean
+): Promise<{ message: string }> {
+  if (demoMode) {
+    await new Promise((resolve) => setTimeout(resolve, 350))
+    if (!currentPassword || !newPassword) {
+      throw new ApiError("Current and new password are required.", 400)
+    }
+    if (newPassword.length < 8) {
+      throw new ApiError("New password must be at least 8 characters.", 400)
+    }
+    return { message: "Password updated successfully (Demo)." }
+  }
+
+  const response = await fetch(`${API_BASE}/auth/change-password`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      current_password: currentPassword,
+      new_password: newPassword,
+    }),
+  })
+
+  const body = await parseJsonSafe(response)
+  const detail = extractErrorDetail(body)
+
+  if (!response.ok) {
+    throw new ApiError(
+      detail || "Unable to update password. Please verify your current password.",
+      response.status
+    )
+  }
+
+  const payload =
+    body && typeof body === "object" && !Array.isArray(body)
+      ? (body as { message?: unknown })
+      : null
+
+  return {
+    message:
+      payload && typeof payload.message === "string" && payload.message.trim()
+        ? payload.message.trim()
+        : "Password updated successfully.",
+  }
+}
+
 export async function scanBleProximity(options: {
   expectedName?: string | null
   expectedServiceUuid?: string | null
@@ -894,14 +1031,28 @@ export async function scanBleProximity(options: {
   }
 
   if (expectedServiceUuid && device.gatt) {
+    let server: WebBluetoothGattServer | null = null
     try {
-      const server = await device.gatt.connect()
-      await server.getPrimaryService(expectedServiceUuid)
-      server.disconnect()
+      server = await device.gatt.connect()
+      const service = await server.getPrimaryService(expectedServiceUuid)
+      try {
+        const characteristic = await service.getCharacteristic(BLE_BEACON_CHAR_UUID)
+        if (typeof characteristic.readValue === "function") {
+          await characteristic.readValue()
+        }
+      } catch {
+        // Optional characteristic read: primary service verification already succeeded
+      }
     } catch {
       throw new Error(
         "Could not verify the Smart Presence BLE service on that device. Move closer to the instructor's laptop and retry."
       )
+    } finally {
+      try {
+        server?.disconnect()
+      } catch {
+        // Ignore disconnect cleanup errors
+      }
     }
   }
 

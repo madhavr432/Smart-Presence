@@ -692,6 +692,33 @@ export async function loginFaculty(email: string, password: string, demoMode = i
   }
 }
 
+export type ChangePasswordResult = {
+  message: string
+}
+
+export async function changeFacultyPassword(
+  currentPassword: string,
+  newPassword: string,
+  demoMode = isDemoMode,
+): Promise<ChangePasswordResult> {
+  if (demoMode) {
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    return { message: "Password updated successfully (Demo)" }
+  }
+
+  const raw = await request<Partial<ChangePasswordResult>>("/auth/change-password", {
+    method: "POST",
+    body: JSON.stringify({
+      current_password: currentPassword,
+      new_password: newPassword,
+    }),
+  })
+
+  return {
+    message: typeof raw.message === "string" && raw.message.trim() ? raw.message : "Password updated successfully",
+  }
+}
+
 export async function fetchFacultyProfile(demoMode = isDemoMode): Promise<FacultyProfile> {
   if (demoMode) return mockFacultyProfile
   const raw = await request<Partial<FacultyProfile> & { teacher_name?: string }>("/faculty/me")

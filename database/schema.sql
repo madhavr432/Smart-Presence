@@ -35,7 +35,10 @@ CREATE TABLE public.attendance (
     session_id integer NOT NULL,
     enrollment_no character varying(50) NOT NULL,
     status character varying(10) NOT NULL,
-    marked_at time without time zone
+    marked_at time without time zone,
+    ble_verified boolean DEFAULT false NOT NULL,
+    ble_device_name character varying(100),
+    ble_rssi integer
 );
 
 
@@ -78,7 +81,11 @@ CREATE TABLE public.attendance_session (
     session_date date NOT NULL,
     started_at time without time zone NOT NULL,
     closed_at time without time zone,
-    status character varying(10) NOT NULL
+    status character varying(10) NOT NULL,
+    ble_required boolean DEFAULT false NOT NULL,
+    ble_strict boolean DEFAULT false NOT NULL,
+    ble_beacon_name character varying(100),
+    ble_service_uuid character varying(64)
 );
 
 

@@ -6,6 +6,7 @@ export const metadata: Metadata = {
   title: 'Smart Presence | Faculty Attendance',
   description: 'Manage teaching assignments, live attendance sessions, and faculty attendance reports with Smart Presence.',
   generator: 'v0.app',
+  manifest: '/manifest.webmanifest',
   icons: {
     icon: [
       {

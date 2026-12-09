@@ -1,3 +1,5 @@
+from collections import defaultdict, deque
+from contextlib import asynccontextmanager
 import datetime
 import io
 import ipaddress
@@ -6,6 +8,8 @@ import os
 from pathlib import Path
 import re
 import secrets
+import threading
+import time
 from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -41,9 +45,9 @@ from webauthn.helpers.structs import (
 )
 
 try:
-    from database import get_db
+    from database import close_pool, get_db
 except ImportError:
-    from backend.database import get_db
+    from backend.database import close_pool, get_db
 
 ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
 load_dotenv(ENV_PATH)
@@ -70,7 +74,14 @@ CORS_ORIGIN_REGEX = os.getenv("CORS_ORIGIN_REGEX") or None
 QR_DIR = Path(__file__).resolve().parent / "qr_codes"
 QR_DIR.mkdir(exist_ok=True)
 
-app = FastAPI(title="Smart Presence API")
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    """Close the database connection pool cleanly when the app shuts down."""
+    yield
+    close_pool()
+
+
+app = FastAPI(title="Smart Presence API", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ORIGINS,
@@ -90,6 +101,13 @@ class LoginRequest(BaseModel):
     ]
     login_id: Annotated[str, Field(..., description="Enter your login id")]
     password: Annotated[str, Field(..., description="Enter the password")]
+
+
+class ChangePasswordRequest(BaseModel):
+    """Request payload for updating the authenticated user's password."""
+
+    current_password: str
+    new_password: str
 
 
 class OverrideAttendanceRequest(BaseModel):
@@ -412,6 +430,55 @@ def _verify_password(plain_password: str, password_hash: str | None) -> bool:
         return False
 
 
+_rate_limit_lock = threading.Lock()
+_rate_limit_buckets: dict[tuple[str, str], deque[float]] = defaultdict(deque)
+
+
+def _is_rate_limit_enabled() -> bool:
+    """Return whether in-memory sliding-window rate limiting is enabled."""
+    return os.getenv("RATE_LIMIT_ENABLED", "true").strip().lower() != "false"
+
+
+def _get_client_ip(request: Request) -> str:
+    """Extract client IP address from X-Forwarded-For or socket metadata."""
+    forwarded_for = (request.headers.get("x-forwarded-for") or "").strip()
+    if forwarded_for:
+        first_ip = forwarded_for.split(",")[0].strip()
+        if first_ip:
+            return first_ip
+    if request.client and request.client.host:
+        return request.client.host
+    return "unknown"
+
+
+def _check_rate_limit(
+    bucket: str, key: str, limit: int, window_seconds: int
+) -> None:
+    """Enforce a thread-safe sliding-window rate limit for `(bucket, key)`."""
+    if not _is_rate_limit_enabled():
+        return
+    now = time.monotonic()
+    cutoff = now - window_seconds
+    bucket_key = (bucket, key)
+    with _rate_limit_lock:
+        timestamps = _rate_limit_buckets[bucket_key]
+        while timestamps and timestamps[0] <= cutoff:
+            timestamps.popleft()
+        if len(timestamps) >= limit:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many requests. Please wait a moment and try again.",
+            )
+        timestamps.append(now)
+
+
+def _prune_stale_challenges(cursor: psycopg.Cursor[Any]) -> None:
+    """Delete WebAuthn challenges that expired more than one hour ago."""
+    cursor.execute(
+        "DELETE FROM webauthn_challenges WHERE expires_at < NOW() - INTERVAL '1 hour';"
+    )
+
+
 def jwt_auth(
     authorization: HTTPAuthorizationCredentials = Depends(bearer_verify),
 ) -> dict[str, Any]:
@@ -507,8 +574,17 @@ def count(db: psycopg.Connection = Depends(get_db)) -> dict[str, int]:
 
 @app.post("/auth/login")
 def login(
-    request: LoginRequest, db: psycopg.Connection = Depends(get_db)
+    request: LoginRequest,
+    http_request: Request,
+    db: psycopg.Connection = Depends(get_db),
 ) -> dict[str, Any]:
+    client_ip = _get_client_ip(http_request)
+    _check_rate_limit(
+        "auth_login",
+        f"{client_ip}:{request.role.strip().lower()}",
+        20,
+        60,
+    )
     login_id = request.login_id.strip()
     if request.role == "faculty":
         cursor = db.cursor()
@@ -585,6 +661,75 @@ def login(
         }
 
     raise HTTPException(status_code=400, detail="Invalid role")
+
+
+_PASSWORD_CHANGE_QUERIES: dict[str, tuple[str, str]] = {
+    "faculty": (
+        "SELECT password_hash FROM faculty WHERE faculty_id = %s FOR UPDATE;",
+        "UPDATE faculty SET password_hash = %s WHERE faculty_id = %s;",
+    ),
+    "student": (
+        "SELECT password_hash FROM students WHERE enrollment_no = %s FOR UPDATE;",
+        "UPDATE students SET password_hash = %s WHERE enrollment_no = %s;",
+    ),
+}
+
+
+@app.post("/auth/change-password")
+def change_password(
+    body: ChangePasswordRequest,
+    payload: dict[str, Any] = Depends(jwt_auth),
+    db: psycopg.Connection = Depends(get_db),
+) -> dict[str, str]:
+    """Verify current password and update password hash for the authenticated user."""
+    role = payload.get("role")
+    if role == "faculty" and payload.get("faculty_id") is not None:
+        user_id: int | str = int(payload["faculty_id"])
+    elif role == "student" and payload.get("enrollment_no"):
+        user_id = str(payload["enrollment_no"])
+    else:
+        raise HTTPException(status_code=403, detail="not allowed to perform this action")
+
+    _check_rate_limit("auth_change_password", f"{role}:{user_id}", 10, 60)
+
+    if len(body.new_password) < 8:
+        raise HTTPException(
+            status_code=400,
+            detail="New password must be at least 8 characters long.",
+        )
+    if body.new_password == body.current_password:
+        raise HTTPException(
+            status_code=400,
+            detail="New password must be different from your current password.",
+        )
+
+    select_sql, update_sql = _PASSWORD_CHANGE_QUERIES[role]
+    cursor = db.cursor()
+    try:
+        cursor.execute(select_sql, (user_id,))
+        row = cursor.fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="User not found")
+
+        if not _verify_password(body.current_password, row[0]):
+            raise HTTPException(
+                status_code=401, detail="Current password is incorrect."
+            )
+
+        new_hash = bcrypt.hashpw(
+            body.new_password.encode("utf-8"), bcrypt.gensalt()
+        ).decode("utf-8")
+        cursor.execute(update_sql, (new_hash, user_id))
+        db.commit()
+        return {"message": "Password updated successfully"}
+    except HTTPException:
+        db.rollback()
+        raise
+    except Error:
+        db.rollback()
+        raise
+    finally:
+        cursor.close()
 
 
 @app.get("/protected")
@@ -1539,9 +1684,10 @@ def biometric_register_options(
     db: psycopg.Connection = Depends(get_db),
 ) -> dict[str, Any]:
     """Generate WebAuthn registration options and store a 5-minute challenge."""
+    enrollment_no = payload["enrollment_no"]
+    _check_rate_limit("biometric_register_options", enrollment_no, 20, 60)
     _ensure_runtime_tables(db)
     origin, rp_id = _resolve_webauthn_context(request)
-    enrollment_no = payload["enrollment_no"]
     cursor = db.cursor()
     try:
         cursor.execute(
@@ -1580,6 +1726,7 @@ def biometric_register_options(
             ),
             exclude_credentials=[],
         )
+        _prune_stale_challenges(cursor)
         expires_at = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(
             minutes=5
         )
@@ -1750,12 +1897,13 @@ def faculty_reset_student_biometric(
     db: psycopg.Connection = Depends(get_db),
 ) -> dict[str, Any]:
     """Allow assigned faculty to reset a student's bound biometric passkey and challenges."""
+    faculty_id = payload["faculty_id"]
+    _check_rate_limit("faculty_biometric_reset", str(faculty_id), 30, 60)
     _ensure_runtime_tables(db)
     clean_enrollment = enrollment_no.strip()
     if not clean_enrollment:
         raise HTTPException(status_code=404, detail="Student not found")
 
-    faculty_id = payload["faculty_id"]
     cursor = db.cursor()
     try:
         cursor.execute(
@@ -1823,9 +1971,10 @@ def biometric_assert_options(
     db: psycopg.Connection = Depends(get_db),
 ) -> dict[str, Any]:
     """Generate WebAuthn assertion options for attendance verification."""
+    enrollment_no = payload["enrollment_no"]
+    _check_rate_limit("biometric_assert_options", enrollment_no, 20, 60)
     _ensure_runtime_tables(db)
     origin, rp_id = _resolve_webauthn_context(request)
-    enrollment_no = payload["enrollment_no"]
     cursor = db.cursor()
     try:
         cursor.execute(
@@ -1852,6 +2001,7 @@ def biometric_assert_options(
             allow_credentials=allow_credentials,
             user_verification=UserVerificationRequirement.REQUIRED,
         )
+        _prune_stale_challenges(cursor)
         expires_at = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(
             minutes=5
         )
@@ -1883,6 +2033,114 @@ def biometric_assert_options(
         cursor.close()
 
 
+@app.get("/student/session/requirements")
+def get_student_session_requirements(
+    token: str,
+    payload: dict[str, Any] = Depends(require_student),
+    db: psycopg.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    """Return BLE proximity requirements and eligibility state for a scanned session."""
+    _ensure_runtime_tables(db)
+    enrollment_no = payload["enrollment_no"]
+    cursor = db.cursor()
+    try:
+        cursor.execute(
+            """
+            SELECT
+                s.session_id,
+                s.status,
+                ta.class_id,
+                ta.lab_batch,
+                ta.room_no,
+                sub.subject_id,
+                sub.subject_name,
+                s.ble_required,
+                s.ble_strict,
+                s.ble_beacon_name,
+                s.ble_service_uuid
+            FROM attendance_session s
+            JOIN teaching_assignment ta ON ta.assignment_id = s.assignment_id
+            JOIN subjects sub ON sub.subject_id = ta.subject_id
+            WHERE s.session_token = %s;
+            """,
+            (token,),
+        )
+        session_row = cursor.fetchone()
+        if session_row is None:
+            raise HTTPException(
+                status_code=404, detail="Invalid or expired session token"
+            )
+
+        (
+            session_id,
+            status,
+            req_class_id,
+            req_lab_batch,
+            room_no,
+            subject_id,
+            subject_name,
+            ble_required,
+            ble_strict,
+            ble_beacon_name,
+            ble_service_uuid,
+        ) = session_row
+
+        if status == "CLOSED":
+            raise HTTPException(status_code=403, detail="Session is CLOSED")
+        if status != "OPEN":
+            raise HTTPException(
+                status_code=403, detail="not allowed to perform this action"
+            )
+
+        cursor.execute(
+            "SELECT class_id, lab_batch FROM students WHERE enrollment_no = %s;",
+            (enrollment_no,),
+        )
+        student_row = cursor.fetchone()
+        if student_row is None:
+            raise HTTPException(status_code=404, detail="Student not found")
+
+        student_class_id, student_lab_batch = student_row
+        eligible = student_class_id == req_class_id and (
+            req_lab_batch is None or student_lab_batch == req_lab_batch
+        )
+        if not eligible:
+            raise HTTPException(
+                status_code=403,
+                detail="Class / Lab Batch mismatch — you are not eligible for this session",
+            )
+
+        cursor.execute(
+            """
+            SELECT 1
+            FROM attendance
+            WHERE session_id = %s
+              AND enrollment_no = %s
+            LIMIT 1;
+            """,
+            (session_id, enrollment_no),
+        )
+        already_marked = cursor.fetchone() is not None
+
+        return {
+            "session_id": int(session_id),
+            "subject_id": subject_id,
+            "subject_name": subject_name,
+            "room_no": room_no,
+            "lab_batch": req_lab_batch,
+            "ble_required": bool(ble_required),
+            "ble_strict": bool(ble_strict),
+            "ble_beacon_name": ble_beacon_name,
+            "ble_service_uuid": ble_service_uuid,
+            "already_marked": already_marked,
+        }
+    except Error:
+        db.rollback()
+        raise
+    finally:
+        cursor.close()
+
+
 @app.post("/student/attendance/mark")
 def attendance_mark(
     token: str,
@@ -1891,12 +2149,13 @@ def attendance_mark(
     payload: dict[str, Any] = Depends(require_student),
     db: psycopg.Connection = Depends(get_db),
 ) -> dict[str, Any]:
+    enrollment_no = payload["enrollment_no"]
+    _check_rate_limit("attendance_mark", enrollment_no, 30, 60)
     _ensure_runtime_tables(db)
     require_biometric = (
         os.getenv("REQUIRE_BIOMETRIC_ATTENDANCE", "true").strip().lower() != "false"
     )
 
-    enrollment_no = payload["enrollment_no"]
     cursor = db.cursor()
     try:
         cursor.execute(

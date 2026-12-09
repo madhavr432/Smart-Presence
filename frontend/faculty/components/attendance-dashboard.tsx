@@ -12,7 +12,6 @@ import {
   Bluetooth,
   BookOpen,
   CalendarDays,
-  Check,
   CheckCircle2,
   ChevronDown,
   ChevronLeft,
@@ -29,7 +28,6 @@ import {
   LogOut,
   Mail,
   Menu,
-  MoreHorizontal,
   Plus,
   QrCode,
   Radio,
@@ -62,6 +60,7 @@ import type {
 import {
   ApiError,
   assignments as fallbackAssignments,
+  changeFacultyPassword,
   closeSession,
   fetchAssignments,
   fetchClassStudents,
@@ -132,6 +131,57 @@ function formatDate(date: string) {
 
 function getSessionTotal(row: SessionRecord): number {
   return row.total_eligible ?? row.present + row.absent + (row.pending ?? 0)
+}
+
+function getWeekDayNumber(classDay: string, referenceDate = new Date()): number {
+  const dayMap: Record<string, number> = {
+    mon: 0,
+    monday: 0,
+    tue: 1,
+    tuesday: 1,
+    wed: 2,
+    wednesday: 2,
+    thu: 3,
+    thursday: 3,
+    fri: 4,
+    friday: 4,
+    sat: 5,
+    saturday: 5,
+    sun: 6,
+    sunday: 6,
+  }
+  const normalized = classDay.trim().toLowerCase()
+  const offset = dayMap[normalized] ?? dayMap[normalized.slice(0, 3)] ?? 0
+  const jsDay = referenceDate.getDay()
+  const mondayOffset = jsDay === 0 ? -6 : 1 - jsDay
+  const target = new Date(
+    referenceDate.getFullYear(),
+    referenceDate.getMonth(),
+    referenceDate.getDate() + mondayOffset + offset,
+  )
+  return target.getDate()
+}
+
+function getAcademicYearLabel(referenceDate = new Date()): string {
+  const year = referenceDate.getFullYear()
+  const startYear = referenceDate.getMonth() >= 5 ? year : year - 1
+  const endShort = String((startYear + 1) % 100).padStart(2, "0")
+  return `Academic year ${startYear}–${endShort}`
+}
+
+function downloadCsvFile(filename: string, rows: string[][]) {
+  const csv = rows
+    .map((row) => row.map((cell) => `"${cell.replaceAll('"', '""')}"`).join(","))
+    .join("\n")
+  const blob = new Blob([csv], { type: "text/csv;charset=utf-8" })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement("a")
+  link.href = url
+  link.download = filename
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
 function getPaginationPages(current: number, total: number): Array<number | "ellipsis"> {
@@ -334,9 +384,6 @@ function AssignmentCard({
     <article className="assignment-card">
       <div className="assignment-card-top">
         <span className="subject-code">{item.subject_id}</span>
-        <button className="icon-button subtle" aria-label={`More options for ${item.subject_name}`}>
-          <MoreHorizontal size={18} />
-        </button>
       </div>
       <h3>{item.subject_name}</h3>
       <div className="assignment-meta">
@@ -593,11 +640,24 @@ export function AttendanceDashboard() {
   const [drawerResetFeedback, setDrawerResetFeedback] = useState<ResetFeedback | null>(null)
   const [drawerOverridingSessionId, setDrawerOverridingSessionId] = useState<number | null>(null)
 
+  // Profile dropdown & Change Password modal state
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false)
+  const [changePasswordOpen, setChangePasswordOpen] = useState(false)
+  const [currentPassword, setCurrentPassword] = useState("")
+  const [newPassword, setNewPassword] = useState("")
+  const [confirmPassword, setConfirmPassword] = useState("")
+  const [changePasswordPending, setChangePasswordPending] = useState(false)
+  const [changePasswordFeedback, setChangePasswordFeedback] = useState<ResetFeedback | null>(null)
+
   const qrContainerRef = useRef<HTMLDivElement | null>(null)
   const rosterSearchRef = useRef<HTMLInputElement | null>(null)
   const classRosterRef = useRef<HTMLElement | null>(null)
   const sessionRef = useRef<AttendanceSession | null>(null)
+  const profileMenuRef = useRef<HTMLDivElement | null>(null)
+  const studentDrawerTargetRef = useRef<string | null>(null)
 
+  const currentYear = new Date().getFullYear()
+  const academicYearLabel = getAcademicYearLabel()
   const today = new Intl.DateTimeFormat("en-US", {
     weekday: "long",
     month: "long",
@@ -655,6 +715,7 @@ export function AttendanceDashboard() {
       setClassRosterError("")
       setClassStudentSearch("")
       setStudentDrawerEnrollmentNo(null)
+      studentDrawerTargetRef.current = null
       setStudentDetail(null)
       setStudentDetailLoading(false)
       setStudentDetailError("")
@@ -664,6 +725,13 @@ export function AttendanceDashboard() {
       setDrawerResetPending(false)
       setDrawerResetFeedback(null)
       setDrawerOverridingSessionId(null)
+      setProfileMenuOpen(false)
+      setChangePasswordOpen(false)
+      setCurrentPassword("")
+      setNewPassword("")
+      setConfirmPassword("")
+      setChangePasswordPending(false)
+      setChangePasswordFeedback(null)
       setTopSearch("")
       setHistorySearch("")
       setHistoryPage(1)
@@ -886,6 +954,26 @@ export function AttendanceDashboard() {
     return () => window.clearTimeout(timeout)
   }, [toast])
 
+  useEffect(() => {
+    if (!profileMenuOpen) return
+    const handlePointerDown = (event: MouseEvent) => {
+      if (profileMenuRef.current && !profileMenuRef.current.contains(event.target as Node)) {
+        setProfileMenuOpen(false)
+      }
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setProfileMenuOpen(false)
+      }
+    }
+    document.addEventListener("mousedown", handlePointerDown)
+    document.addEventListener("keydown", handleKeyDown)
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown)
+      document.removeEventListener("keydown", handleKeyDown)
+    }
+  }, [profileMenuOpen])
+
   // Fetch backend QR image when in live mode with an active session
   useEffect(() => {
     if (!isAuthenticated || demoMode || !session || session.status !== "OPEN") {
@@ -997,8 +1085,9 @@ export function AttendanceDashboard() {
   )
 
   const averageAttendance = useMemo(() => {
-    if (historyList.length === 0) return demoMode ? 87 : 0
-    const totals = historyList.reduce(
+    const closedSessions = historyList.filter((row) => row.status === "CLOSED")
+    if (closedSessions.length === 0) return demoMode ? 87 : 0
+    const totals = closedSessions.reduce(
       (acc, row) => {
         acc.present += row.present
         acc.total += getSessionTotal(row)
@@ -1006,7 +1095,7 @@ export function AttendanceDashboard() {
       },
       { present: 0, total: 0 },
     )
-    return totals.total > 0 ? Math.round((totals.present / totals.total) * 100) : 0
+    return totals.total > 0 ? Math.round((totals.present / totals.total) * 100) : demoMode ? 87 : 0
   }, [demoMode, historyList])
 
   const primaryAssignment = selectedAssignment ?? assignmentsList[0] ?? null
@@ -1122,7 +1211,9 @@ export function AttendanceDashboard() {
 
   async function openStudentDrawer(enrollmentNo: string) {
     const normalized = enrollmentNo.trim()
+    studentDrawerTargetRef.current = normalized
     setStudentDrawerEnrollmentNo(normalized)
+    setStudentDetail(null)
     setStudentDetailLoading(true)
     setStudentDetailError("")
     setStudentHistoryFilter("All")
@@ -1131,15 +1222,19 @@ export function AttendanceDashboard() {
     setDrawerResetFeedback(null)
     try {
       const detail = await fetchFacultyStudentAttendance(normalized, demoMode)
+      if (studentDrawerTargetRef.current !== normalized) return
       setStudentDetail(detail)
     } catch (err) {
+      if (studentDrawerTargetRef.current !== normalized) return
       if (err instanceof ApiError && err.status === 401) {
         signOut("Session expired. Please sign in again.")
         return
       }
       setStudentDetailError(err instanceof Error ? err.message : "Could not load student attendance profile.")
     } finally {
-      setStudentDetailLoading(false)
+      if (studentDrawerTargetRef.current === normalized) {
+        setStudentDetailLoading(false)
+      }
     }
   }
 
@@ -1248,7 +1343,63 @@ export function AttendanceDashboard() {
       signOut("Switched to Live API mode. Please sign in with your faculty credentials.")
       setDemoMode(false)
     } else {
+      if (session?.status === "OPEN") {
+        const confirmed = window.confirm(
+          "An attendance session is still OPEN on the server. Switch to Demo Mode anyway?",
+        )
+        if (!confirmed) return
+      }
       void handleEnterDemoMode()
+    }
+  }
+
+  function openChangePasswordModal() {
+    setProfileMenuOpen(false)
+    setMobileNav(false)
+    setCurrentPassword("")
+    setNewPassword("")
+    setConfirmPassword("")
+    setChangePasswordFeedback(null)
+    setChangePasswordOpen(true)
+  }
+
+  async function handleChangePasswordSubmit(event: FormEvent) {
+    event.preventDefault()
+    if (changePasswordPending) return
+
+    if (!currentPassword) {
+      setChangePasswordFeedback({ tone: "error", text: "Please enter your current password." })
+      return
+    }
+    if (newPassword.length < 8) {
+      setChangePasswordFeedback({ tone: "error", text: "New password must be at least 8 characters." })
+      return
+    }
+    if (newPassword !== confirmPassword) {
+      setChangePasswordFeedback({ tone: "error", text: "New password and confirmation do not match." })
+      return
+    }
+
+    setChangePasswordPending(true)
+    setChangePasswordFeedback(null)
+    try {
+      const result = await changeFacultyPassword(currentPassword, newPassword, demoMode)
+      setCurrentPassword("")
+      setNewPassword("")
+      setConfirmPassword("")
+      setChangePasswordFeedback({ tone: "success", text: result.message })
+      setToast(result.message)
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        signOut("Session expired. Please sign in again.")
+        return
+      }
+      setChangePasswordFeedback({
+        tone: "error",
+        text: err instanceof Error ? err.message : "Could not update password. Please try again.",
+      })
+    } finally {
+      setChangePasswordPending(false)
     }
   }
 
@@ -1724,19 +1875,41 @@ export function AttendanceDashboard() {
         formatShortTime(row.marked_at),
       ]),
     ]
-    const csv = rows
-      .map((row) => row.map((cell) => `"${cell.replaceAll('"', '""')}"`).join(","))
-      .join("\n")
-    const blob = new Blob([csv], { type: "text/csv;charset=utf-8" })
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement("a")
-    link.href = url
-    link.download = `student-${student.enrollment_no}-attendance.csv`
-    document.body.appendChild(link)
-    link.click()
-    link.remove()
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    downloadCsvFile(`student-${student.enrollment_no}-attendance.csv`, rows)
     setToast(`Exported attendance CSV for ${student.enrollment_no}`)
+  }
+
+  function exportLiveRosterCsv() {
+    if (!session || students.length === 0) {
+      setToast("No live roster students to export.")
+      return
+    }
+    const rows: string[][] = [
+      [
+        "Roll No.",
+        "Enrollment No.",
+        "Student Name",
+        "Lab Batch",
+        "Status",
+        "Marked At",
+        "BLE Verified",
+        "BLE Device",
+        "BLE RSSI (dBm)",
+      ],
+      ...students.map((student) => [
+        String(student.roll_no),
+        student.enrollment_no,
+        student.student_name,
+        student.lab_batch ?? "Full class",
+        student.status,
+        formatShortTime(student.marked_at),
+        student.ble_verified ? "Yes" : "No",
+        student.ble_device_name ?? "",
+        student.ble_rssi !== null && student.ble_rssi !== undefined ? String(student.ble_rssi) : "",
+      ]),
+    ]
+    downloadCsvFile(`live-roster-session-${session.session_id}.csv`, rows)
+    setToast(`Exported live roster CSV (${students.length} students)`)
   }
 
   async function handleSyncSchedule() {
@@ -1767,18 +1940,7 @@ export function AttendanceDashboard() {
         row.status,
       ]),
     ]
-    const blob = new Blob(
-      [rows.map((row) => row.map((cell) => `"${cell.replaceAll('"', '""')}"`).join(",")).join("\n")],
-      { type: "text/csv;charset=utf-8" },
-    )
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement("a")
-    link.href = url
-    link.download = "smart-presence-attendance-history.csv"
-    document.body.appendChild(link)
-    link.click()
-    link.remove()
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    downloadCsvFile("smart-presence-attendance-history.csv", rows)
     setToast("Attendance history exported")
   }
 
@@ -1831,18 +1993,7 @@ export function AttendanceDashboard() {
       }
     }
 
-    const csv = rows
-      .map((row) => row.map((cell) => `"${cell.replaceAll('"', '""')}"`).join(","))
-      .join("\n")
-    const blob = new Blob([csv], { type: "text/csv;charset=utf-8" })
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement("a")
-    link.href = url
-    link.download = `session-${record.session_id}.csv`
-    document.body.appendChild(link)
-    link.click()
-    link.remove()
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    downloadCsvFile(`session-${record.session_id}.csv`, rows)
     setToast(`Exported session report #${record.session_id}`)
   }
 
@@ -1998,6 +2149,10 @@ export function AttendanceDashboard() {
               Visit help center <ArrowRight size={13} />
             </button>
           </div>
+          <button className="sidebar-footer" onClick={openChangePasswordModal}>
+            <KeyRound size={17} />
+            Change password
+          </button>
           <button className="sidebar-footer" onClick={toggleModeFromTopbar}>
             <Settings2 size={17} />
             {demoMode ? "Switch to Live API" : "Switch to Demo Mode"}
@@ -2060,13 +2215,45 @@ export function AttendanceDashboard() {
               <Bell size={18} />
               <i />
             </button>
-            <div className="top-profile">
-              <div className="profile-avatar small">{facultyInitials}</div>
-              <div>
-                <strong>{faculty.faculty_name}</strong>
-                <span>{faculty.email}</span>
-              </div>
-              <ChevronDown size={15} className="top-profile-chevron" />
+            <div className="profile-dropdown-wrap" ref={profileMenuRef}>
+              <button
+                type="button"
+                className="top-profile"
+                aria-haspopup="menu"
+                aria-expanded={profileMenuOpen}
+                onClick={() => setProfileMenuOpen((prev) => !prev)}
+              >
+                <div className="profile-avatar small">{facultyInitials}</div>
+                <div className="top-profile-copy">
+                  <strong>{faculty.faculty_name}</strong>
+                  <span>{faculty.email}</span>
+                </div>
+                <ChevronDown size={15} className={`top-profile-chevron ${profileMenuOpen ? "is-open" : ""}`} />
+              </button>
+              {profileMenuOpen && (
+                <div className="profile-dropdown-menu" role="menu" aria-label="Faculty account menu">
+                  <div className="profile-dropdown-header">
+                    <strong>{faculty.faculty_name}</strong>
+                    <span>{faculty.email}</span>
+                  </div>
+                  <button type="button" className="profile-dropdown-item" role="menuitem" onClick={openChangePasswordModal}>
+                    <KeyRound size={14} />
+                    <span>Change Password</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="profile-dropdown-item is-danger"
+                    role="menuitem"
+                    onClick={() => {
+                      setProfileMenuOpen(false)
+                      signOut("Signed out")
+                    }}
+                  >
+                    <LogOut size={14} />
+                    <span>Sign Out</span>
+                  </button>
+                </div>
+              )}
             </div>
             <button className="icon-button top-signout" onClick={() => signOut("Signed out")} aria-label="Sign out" title="Sign out">
               <LogOut size={16} />
@@ -2361,16 +2548,13 @@ export function AttendanceDashboard() {
                     </div>
                     <p>Your next classes across all sections</p>
                   </div>
-                  <button className="icon-button outlined-icon" aria-label="Previous week">
-                    <ChevronLeft size={17} />
-                  </button>
                 </div>
                 <div className="schedule-strip">
-                  {filteredAssignments.map((item, index) => (
+                  {filteredAssignments.map((item) => (
                     <div className="schedule-row" key={`schedule-${item.assignment_id}`}>
                       <div className="schedule-date">
                         <span>{item.class_day.slice(0, 3).toUpperCase()}</span>
-                        <strong>{15 + index}</strong>
+                        <strong>{getWeekDayNumber(item.class_day)}</strong>
                       </div>
                       <div className="schedule-time">
                         {item.start_time}
@@ -2407,7 +2591,7 @@ export function AttendanceDashboard() {
                 </div>
                 <div className="date-display">
                   <CalendarDays size={17} />
-                  Academic year 2025–26
+                  {academicYearLabel}
                 </div>
               </div>
 
@@ -2854,8 +3038,14 @@ export function AttendanceDashboard() {
                           <h2>Student attendance</h2>
                           <p>{demoMode ? "Updates as students check in" : "Polling live FastAPI roster every 4 seconds"}</p>
                         </div>
-                        <button className="icon-button outlined-icon" aria-label="Roster options">
-                          <MoreHorizontal size={18} />
+                        <button
+                          type="button"
+                          className="button-secondary roster-export-btn"
+                          disabled={students.length === 0}
+                          onClick={exportLiveRosterCsv}
+                        >
+                          <Download size={13} />
+                          Export Roster CSV
                         </button>
                       </div>
 
@@ -3216,7 +3406,7 @@ export function AttendanceDashboard() {
         </main>
 
         <footer className="app-footer">
-          <span>© 2026 Smart Presence</span>
+          <span>© {currentYear} Smart Presence</span>
           <span>
             <span className="footer-status-dot" />
             {demoMode ? "Demo environment active" : "Connected to Smart Presence API"}
@@ -3353,6 +3543,7 @@ export function AttendanceDashboard() {
           className="drawer-backdrop"
           onMouseDown={(event) => {
             if (event.target === event.currentTarget) {
+              studentDrawerTargetRef.current = null
               setStudentDrawerEnrollmentNo(null)
             }
           }}
@@ -3362,7 +3553,10 @@ export function AttendanceDashboard() {
               <button
                 type="button"
                 className="icon-button outlined-icon"
-                onClick={() => setStudentDrawerEnrollmentNo(null)}
+                onClick={() => {
+                  studentDrawerTargetRef.current = null
+                  setStudentDrawerEnrollmentNo(null)
+                }}
                 aria-label="Close student profile"
               >
                 <ArrowLeft size={17} />
@@ -3382,7 +3576,10 @@ export function AttendanceDashboard() {
                 <button
                   type="button"
                   className="icon-button outlined-icon"
-                  onClick={() => setStudentDrawerEnrollmentNo(null)}
+                  onClick={() => {
+                    studentDrawerTargetRef.current = null
+                    setStudentDrawerEnrollmentNo(null)
+                  }}
                   aria-label="Close drawer"
                 >
                   <X size={17} />
@@ -3666,6 +3863,128 @@ export function AttendanceDashboard() {
               ) : null}
             </div>
           </aside>
+        </div>
+      )}
+
+      {changePasswordOpen && (
+        <div
+          className="modal-backdrop"
+          role="presentation"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget && !changePasswordPending) {
+              setChangePasswordOpen(false)
+            }
+          }}
+        >
+          <section
+            className="confirm-modal password-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="change-password-title"
+          >
+            <div className="password-modal-head">
+              <div className="password-modal-icon">
+                <KeyRound size={19} />
+              </div>
+              <button
+                type="button"
+                className="icon-button outlined-icon"
+                aria-label="Close change password modal"
+                disabled={changePasswordPending}
+                onClick={() => setChangePasswordOpen(false)}
+              >
+                <X size={15} />
+              </button>
+            </div>
+            <h2 id="change-password-title">Change password</h2>
+            <p>Update your Smart Presence faculty account password. Use at least 8 characters.</p>
+
+            {changePasswordFeedback && (
+              <div
+                className={`inline-feedback ${
+                  changePasswordFeedback.tone === "error" ? "is-error" : "is-success"
+                }`}
+                role={changePasswordFeedback.tone === "error" ? "alert" : "status"}
+              >
+                {changePasswordFeedback.tone === "error" ? (
+                  <AlertCircle size={15} />
+                ) : (
+                  <CheckCircle2 size={15} />
+                )}
+                <span>{changePasswordFeedback.text}</span>
+              </div>
+            )}
+
+            <form className="password-modal-form" onSubmit={handleChangePasswordSubmit}>
+              <label className="auth-field">
+                <span>Current password</span>
+                <div className="auth-input-wrap">
+                  <Lock size={15} />
+                  <input
+                    type="password"
+                    autoComplete="current-password"
+                    placeholder="Enter current password"
+                    value={currentPassword}
+                    onChange={(event) => {
+                      setCurrentPassword(event.target.value)
+                      if (changePasswordFeedback) setChangePasswordFeedback(null)
+                    }}
+                    disabled={changePasswordPending}
+                  />
+                </div>
+              </label>
+
+              <label className="auth-field">
+                <span>New password</span>
+                <div className="auth-input-wrap">
+                  <KeyRound size={15} />
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    placeholder="Minimum 8 characters"
+                    value={newPassword}
+                    onChange={(event) => {
+                      setNewPassword(event.target.value)
+                      if (changePasswordFeedback) setChangePasswordFeedback(null)
+                    }}
+                    disabled={changePasswordPending}
+                  />
+                </div>
+              </label>
+
+              <label className="auth-field">
+                <span>Confirm new password</span>
+                <div className="auth-input-wrap">
+                  <ShieldCheck size={15} />
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    placeholder="Re-enter new password"
+                    value={confirmPassword}
+                    onChange={(event) => {
+                      setConfirmPassword(event.target.value)
+                      if (changePasswordFeedback) setChangePasswordFeedback(null)
+                    }}
+                    disabled={changePasswordPending}
+                  />
+                </div>
+              </label>
+
+              <div className="confirm-actions">
+                <button
+                  type="button"
+                  className="button-secondary"
+                  disabled={changePasswordPending}
+                  onClick={() => setChangePasswordOpen(false)}
+                >
+                  {changePasswordFeedback?.tone === "success" ? "Close" : "Cancel"}
+                </button>
+                <button type="submit" className="button-primary" disabled={changePasswordPending}>
+                  {changePasswordPending ? "Updating..." : "Update Password"}
+                </button>
+              </div>
+            </form>
+          </section>
         </div>
       )}
 
