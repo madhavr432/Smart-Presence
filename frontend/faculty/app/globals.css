@@ -245,6 +245,7 @@ button:disabled { opacity: 0.6; cursor: not-allowed; }
   display: flex;
   width: 64px;
   flex-direction: column;
+  overflow-y: auto;
   border-right: 1px solid #e4e4e7;
   background: #fff;
   transition: transform .22s ease;
@@ -1206,7 +1207,7 @@ button:disabled { opacity: 0.6; cursor: not-allowed; }
 .tiny-progress { width: 44px; height: 4px; margin: 0; }
 .row-detail-button { display: grid; width: 25px; height: 25px; place-items: center; border: 0; border-radius: 5px; color: #52525b; background: transparent; }
 .row-detail-button:hover { color: #18181b; background: #eeedfa; }
-.history-pagination { display: flex; align-items: center; justify-content: space-between; padding: 11px 16px; border-top: 1px solid #e4e4e7; color: #71717a; font-size: 9px; }
+.history-pagination { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 11px 16px; border-top: 1px solid #e4e4e7; color: #71717a; font-size: 9px; }
 .history-pagination strong { color: #18181b; }
 .history-pagination > div { display: flex; align-items: center; gap: 4px; }
 .pagination-button, .pagination-current { display: grid; width: 26px; height: 26px; place-items: center; border: 1px solid transparent; border-radius: 6px; color: #52525b; background: transparent; font-size: 9px; }
@@ -1273,8 +1274,9 @@ button:disabled { opacity: 0.6; cursor: not-allowed; }
 }
 .drawer-backdrop { display: flex; justify-content: flex-end; padding: 0; }
 .history-drawer { width: min(440px, 100%); height: 100%; overflow-y: auto; border-left: 1.5px solid #18181b; background: #fff; box-shadow: -4px 0 0 #18181b; animation: slide-in .2s ease-out; }
-.drawer-top { display: flex; height: 62px; align-items: center; justify-content: space-between; padding: 0 17px; border-bottom: 1px solid #e4e4e7; color: #71717a; font-size: 8px; font-weight: 700; letter-spacing: 1px; }
-.drawer-top .outlined-icon { border: 0; }
+.drawer-top { display: flex; min-height: 62px; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 17px; border-bottom: 1px solid #e4e4e7; color: #71717a; font-size: 8px; font-weight: 700; letter-spacing: 1px; }
+.drawer-top > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: center; }
+.drawer-top .outlined-icon { border: 0; flex: 0 0 auto; }
 .drawer-body { padding: 25px 23px; }
 .drawer-subject-icon { display: grid; width: 42px; height: 42px; place-items: center; margin-bottom: 17px; border: 1px solid #18181b; border-radius: 11px; color: #18181b; background: #eeedfa; }
 .drawer-body h2 { margin: 12px 0 5px; color: #18181b; font-size: 19px; letter-spacing: -.5px; }
@@ -1294,7 +1296,48 @@ button:disabled { opacity: 0.6; cursor: not-allowed; }
 .drawer-summary { margin-top: 8px !important; font-family: Arial, sans-serif !important; font-size: 9px !important; }
 .drawer-export { width: 100%; margin-top: 24px; }
 
-/* Assignment Card Paired Actions */
+/* Assignment Card Slot Chips & Paired Actions */
+.slot-count-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 8px;
+  border: 1px solid #d4d4d8;
+  border-radius: 999px;
+  background: #fafafa;
+  color: #52525b;
+  font-size: 9px;
+  font-weight: 650;
+}
+.slot-chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 12px;
+}
+.slot-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 5px 9px;
+  border: 1.5px solid #d4d4d8;
+  border-radius: 999px;
+  background: #fafafa;
+  color: #52525b;
+  font-family: inherit;
+  font-size: 9px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background-color .15s, border-color .15s, color .15s, transform .12s;
+}
+.slot-chip:hover {
+  border-color: #18181b;
+  background: #f3eeff;
+  color: #18181b;
+}
+.slot-chip.is-active {
+  border-color: #18181b;
+  background: #18181b;
+  color: #fff;
+}
 .assignment-card-actions {
   display: flex;
   align-items: center;
@@ -1653,6 +1696,8 @@ button:disabled { opacity: 0.6; cursor: not-allowed; }
 }
 .student-drawer-top-actions {
   display: flex;
+  flex: 0 0 auto;
+  min-width: 0;
   align-items: center;
   gap: 8px;
 }
@@ -1999,6 +2044,30 @@ button:disabled { opacity: 0.6; cursor: not-allowed; }
 @media (min-width: 640px) and (max-width: 767px) {
   .hero-pass { flex-direction: row; text-align: left; }
   .hero-action { width: auto; }
+}
+
+@media (max-width: 520px) {
+  .drawer-top {
+    flex-wrap: wrap;
+    min-height: 56px;
+    padding: 8px 12px;
+    gap: 6px;
+  }
+  .drawer-top > span {
+    flex: 1 1 0;
+  }
+  .student-drawer-top-actions {
+    flex: 0 1 auto;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 6px;
+  }
+  .student-csv-btn {
+    min-height: 26px;
+    padding: 0 8px;
+    font-size: 8px;
+    white-space: nowrap;
+  }
 }
 
 /* Narrow viewports (< 400px) */

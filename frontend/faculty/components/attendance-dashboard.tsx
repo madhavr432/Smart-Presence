@@ -85,6 +85,12 @@ type View = "Overview" | "My Classes & Schedule" | "Live Session" | "Attendance 
 type RosterFilter = "All" | AttendanceStatus
 type BleMode = "off" | "optional" | "strict"
 
+type AssignmentGroup = {
+  key: string
+  primary: Assignment
+  slots: Assignment[]
+}
+
 type ClassDirectoryTarget = {
   key: string
   label: string
@@ -133,25 +139,30 @@ function getSessionTotal(row: SessionRecord): number {
   return row.total_eligible ?? row.present + row.absent + (row.pending ?? 0)
 }
 
-function getWeekDayNumber(classDay: string, referenceDate = new Date()): number {
-  const dayMap: Record<string, number> = {
-    mon: 0,
-    monday: 0,
-    tue: 1,
-    tuesday: 1,
-    wed: 2,
-    wednesday: 2,
-    thu: 3,
-    thursday: 3,
-    fri: 4,
-    friday: 4,
-    sat: 5,
-    saturday: 5,
-    sun: 6,
-    sunday: 6,
-  }
+const WEEKDAY_OFFSET_MAP: Record<string, number> = {
+  mon: 0,
+  monday: 0,
+  tue: 1,
+  tuesday: 1,
+  wed: 2,
+  wednesday: 2,
+  thu: 3,
+  thursday: 3,
+  fri: 4,
+  friday: 4,
+  sat: 5,
+  saturday: 5,
+  sun: 6,
+  sunday: 6,
+}
+
+function getDayOffset(classDay: string): number {
   const normalized = classDay.trim().toLowerCase()
-  const offset = dayMap[normalized] ?? dayMap[normalized.slice(0, 3)] ?? 0
+  return WEEKDAY_OFFSET_MAP[normalized] ?? WEEKDAY_OFFSET_MAP[normalized.slice(0, 3)] ?? 0
+}
+
+function getWeekDayNumber(classDay: string, referenceDate = new Date()): number {
+  const offset = getDayOffset(classDay)
   const jsDay = referenceDate.getDay()
   const mondayOffset = jsDay === 0 ? -6 : 1 - jsDay
   const target = new Date(
@@ -162,6 +173,44 @@ function getWeekDayNumber(classDay: string, referenceDate = new Date()): number 
   return target.getDate()
 }
 
+function compareAssignmentsChronologically(a: Assignment, b: Assignment): number {
+  return getDayOffset(a.class_day) - getDayOffset(b.class_day) || a.start_time.localeCompare(b.start_time)
+}
+
+function assignmentGroupKey(item: Assignment): string {
+  return `${item.subject_id}::${item.class_id}::${item.lab_batch ?? "ALL"}`
+}
+
+function groupAssignments(items: Assignment[], referenceDate = new Date()): AssignmentGroup[] {
+  const buckets = new Map<string, Assignment[]>()
+  for (const item of items) {
+    const key = assignmentGroupKey(item)
+    const list = buckets.get(key)
+    if (list) {
+      list.push(item)
+    } else {
+      buckets.set(key, [item])
+    }
+  }
+
+  const jsDay = referenceDate.getDay()
+  const todayOffset = jsDay === 0 ? 6 : jsDay - 1
+  const nowMinutes = referenceDate.getHours() * 60 + referenceDate.getMinutes()
+
+  const toMinutes = (hhmm: string) => {
+    const [h, m] = hhmm.split(":").map((part) => Number.parseInt(part, 10))
+    return Number.isFinite(h) && Number.isFinite(m) ? h * 60 + m : 0
+  }
+
+  return Array.from(buckets.entries()).map(([key, rawSlots]) => {
+    const slots = [...rawSlots].sort(compareAssignmentsChronologically)
+    const todaySlots = slots.filter((slot) => getDayOffset(slot.class_day) === todayOffset)
+    const primary =
+      todaySlots.find((slot) => toMinutes(slot.end_time) >= nowMinutes) ?? todaySlots[0] ?? slots[0]
+    return { key, primary, slots }
+  })
+}
+
 function getAcademicYearLabel(referenceDate = new Date()): string {
   const year = referenceDate.getFullYear()
   const startYear = referenceDate.getMonth() >= 5 ? year : year - 1
@@ -169,11 +218,15 @@ function getAcademicYearLabel(referenceDate = new Date()): string {
   return `Academic year ${startYear}–${endShort}`
 }
 
-function downloadCsvFile(filename: string, rows: string[][]) {
-  const csv = rows
-    .map((row) => row.map((cell) => `"${cell.replaceAll('"', '""')}"`).join(","))
-    .join("\n")
-  const blob = new Blob([csv], { type: "text/csv;charset=utf-8" })
+function sanitizeCsvCell(cell: string | number | null | undefined): string {
+  const value = String(cell ?? "")
+  const safe = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value
+  return `"${safe.replaceAll('"', '""')}"`
+}
+
+function downloadCsvFile(filename: string, rows: Array<Array<string | number | null | undefined>>) {
+  const csv = rows.map((row) => row.map((cell) => sanitizeCsvCell(cell)).join(",")).join("\n")
+  const blob = new Blob(["\uFEFF", csv], { type: "text/csv;charset=utf-8" })
   const url = URL.createObjectURL(blob)
   const link = document.createElement("a")
   link.href = url
@@ -202,9 +255,13 @@ function getPaginationPages(current: number, total: number): Array<number | "ell
 
 function formatShortTime(value: string | null) {
   if (!value) return "—"
-  if (/^\d{2}:\d{2}/.test(value)) return value.slice(0, 5)
-  const parsed = new Date(value)
-  if (Number.isNaN(parsed.getTime())) return value
+  const trimmed = value.trim()
+  if (!trimmed) return "—"
+  if (/^\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:AM|PM))?$/i.test(trimmed)) {
+    return trimmed.replace(/^(\d{1,2}:\d{2}):\d{2}(\s*(?:AM|PM))?$/i, "$1$2")
+  }
+  const parsed = new Date(trimmed)
+  if (Number.isNaN(parsed.getTime())) return trimmed
   return parsed.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" })
 }
 
@@ -372,18 +429,24 @@ function BleBeaconConfigBar({
 }
 
 function AssignmentCard({
-  item,
+  group,
   onStart,
   onViewStudents,
 }: {
-  item: Assignment
+  group: AssignmentGroup
   onStart: (item: Assignment) => void
   onViewStudents: (item: Assignment) => void
 }) {
+  const [selectedSlotId, setSelectedSlotId] = useState<number>(group.primary.assignment_id)
+  const item = group.slots.find((slot) => slot.assignment_id === selectedSlotId) ?? group.primary
+
   return (
     <article className="assignment-card">
       <div className="assignment-card-top">
         <span className="subject-code">{item.subject_id}</span>
+        <span className="slot-count-badge">
+          {group.slots.length} {group.slots.length === 1 ? "slot / wk" : "slots / wk"}
+        </span>
       </div>
       <h3>{item.subject_name}</h3>
       <div className="assignment-meta">
@@ -396,6 +459,25 @@ function AssignmentCard({
           {item.lab_batch ? `Lab Batch ${item.lab_batch}` : "Full Class Lecture"}
         </span>
       </div>
+      {group.slots.length > 1 && (
+        <div className="slot-chip-list" role="group" aria-label={`Weekly time slots for ${item.subject_name}`}>
+          {group.slots.map((slot) => {
+            const isSelected = slot.assignment_id === item.assignment_id
+            return (
+              <button
+                key={slot.assignment_id}
+                type="button"
+                className={`slot-chip ${isSelected ? "is-active" : ""}`}
+                aria-pressed={isSelected}
+                title={`${slot.class_day} · ${slot.start_time} – ${slot.end_time} (${slot.room_no})`}
+                onClick={() => setSelectedSlotId(slot.assignment_id)}
+              >
+                {slot.class_day.slice(0, 3).toUpperCase()} {slot.start_time}
+              </button>
+            )
+          })}
+        </div>
+      )}
       <div className="assignment-line">
         <span>
           <Clock3 size={15} />
@@ -606,6 +688,7 @@ export function AttendanceDashboard() {
   const [workspaceError, setWorkspaceError] = useState("")
   const [historyFilter, setHistoryFilter] = useState("All sessions")
   const [startingId, setStartingId] = useState<number | null>(null)
+  const [closingSession, setClosingSession] = useState(false)
   const [overridingEnrollmentNo, setOverridingEnrollmentNo] = useState<string | null>(null)
   const [resettingEnrollmentNo, setResettingEnrollmentNo] = useState<string | null>(null)
   const [confirmResetEnrollmentNo, setConfirmResetEnrollmentNo] = useState<string | null>(null)
@@ -655,6 +738,11 @@ export function AttendanceDashboard() {
   const sessionRef = useRef<AttendanceSession | null>(null)
   const profileMenuRef = useRef<HTMLDivElement | null>(null)
   const studentDrawerTargetRef = useRef<string | null>(null)
+  const overridingRef = useRef(false)
+
+  useEffect(() => {
+    overridingRef.current = overridingEnrollmentNo !== null
+  }, [overridingEnrollmentNo])
 
   const currentYear = new Date().getFullYear()
   const academicYearLabel = getAcademicYearLabel()
@@ -695,8 +783,10 @@ export function AttendanceDashboard() {
       })
       setMobileNav(false)
       setConfirmClose(false)
+      setClosingSession(false)
       setDrawer(null)
       setWorkspaceError("")
+      overridingRef.current = false
       setOverridingEnrollmentNo(null)
       setResettingEnrollmentNo(null)
       setConfirmResetEnrollmentNo(null)
@@ -1022,9 +1112,10 @@ export function AttendanceDashboard() {
 
     let cancelled = false
     const pollRoster = async () => {
+      if (overridingRef.current) return
       try {
         const latest = await fetchSessionRoster(session.session_token, false)
-        if (!cancelled) setStudents(latest)
+        if (!cancelled && !overridingRef.current) setStudents(latest)
       } catch (err) {
         if (!cancelled && err instanceof ApiError && err.status === 401) {
           signOut("Session expired. Please sign in again.")
@@ -1052,11 +1143,16 @@ export function AttendanceDashboard() {
 
   const filteredAssignments = useMemo(() => {
     const q = topSearch.trim().toLowerCase()
-    if (!q) return assignmentsList
-    return assignmentsList.filter((item) =>
-      `${item.subject_id} ${item.subject_name} ${item.branch} ${item.section} ${item.room_no}`.toLowerCase().includes(q),
-    )
+    const matching = q
+      ? assignmentsList.filter((item) =>
+          `${item.subject_id} ${item.subject_name} ${item.branch} ${item.section} ${item.room_no}`.toLowerCase().includes(q),
+        )
+      : assignmentsList
+    return [...matching].sort(compareAssignmentsChronologically)
   }, [assignmentsList, topSearch])
+
+  const groupedAssignments = useMemo(() => groupAssignments(assignmentsList), [assignmentsList])
+  const groupedFilteredAssignments = useMemo(() => groupAssignments(filteredAssignments), [filteredAssignments])
 
   const visibleHistory = useMemo(() => {
     const q = historySearch.trim().toLowerCase()
@@ -1098,7 +1194,10 @@ export function AttendanceDashboard() {
     return totals.total > 0 ? Math.round((totals.present / totals.total) * 100) : demoMode ? 87 : 0
   }, [demoMode, historyList])
 
-  const primaryAssignment = selectedAssignment ?? assignmentsList[0] ?? null
+  const primaryAssignment =
+    session?.status === "CLOSED"
+      ? (groupedAssignments[0]?.primary ?? assignmentsList[0] ?? null)
+      : (selectedAssignment ?? groupedAssignments[0]?.primary ?? assignmentsList[0] ?? null)
 
   const classDirectoryOptions = useMemo<ClassDirectoryTarget[]>(() => {
     const seenClasses = new Set<number>()
@@ -1114,16 +1213,17 @@ export function AttendanceDashboard() {
         })
       }
     }
-    for (const item of assignmentsList) {
+    for (const group of groupedAssignments) {
+      const item = group.primary
       options.push({
-        key: `assign-${item.assignment_id}`,
-        label: `${item.subject_id} · ${classLabel(item)}${item.lab_batch ? ` (${item.lab_batch})` : ""}`,
+        key: `group-${group.key}`,
+        label: `${item.subject_id} · ${classLabel(item)}${item.lab_batch ? ` (${item.lab_batch})` : " (Full Class)"}`,
         classId: item.class_id,
         assignmentId: item.assignment_id,
       })
     }
     return options
-  }, [assignmentsList])
+  }, [assignmentsList, groupedAssignments])
 
   const activeClassTarget = useMemo<ClassDirectoryTarget | null>(() => {
     if (classDirectoryOptions.length === 0) return null
@@ -1160,11 +1260,10 @@ export function AttendanceDashboard() {
     void loadClassDirectory(activeClassTarget, demoMode)
   }, [activeClassTarget, demoMode, isAuthenticated, loadClassDirectory])
 
-  useEffect(() => {
-    if (!bleBeaconEdited) {
-      setBleBeaconName(defaultBeaconName(primaryAssignment?.room_no))
-    }
-  }, [bleBeaconEdited, primaryAssignment?.room_no])
+  function handleBleBeaconNameChange(val: string) {
+    setBleBeaconName(val)
+    setBleBeaconEdited(val.length > 0)
+  }
 
   const filteredClassStudents = useMemo<ClassStudentSummary[]>(() => {
     const list = classRoster?.students ?? []
@@ -1239,19 +1338,24 @@ export function AttendanceDashboard() {
   }
 
   async function refreshStudentDrawer(enrollmentNo: string) {
+    const normalized = enrollmentNo.trim()
     try {
-      const detail = await fetchFacultyStudentAttendance(enrollmentNo, demoMode)
+      const detail = await fetchFacultyStudentAttendance(normalized, demoMode)
+      if (studentDrawerTargetRef.current !== normalized) return
       setStudentDetail(detail)
       setStudentDetailError("")
     } catch (err) {
+      if (studentDrawerTargetRef.current !== normalized) return
       if (err instanceof ApiError && err.status === 401) {
         signOut("Session expired. Please sign in again.")
+        return
       }
+      setStudentDetailError(err instanceof Error ? err.message : "Could not refresh student attendance profile.")
     }
   }
 
   function handleViewStudentsFromCard(item: Assignment) {
-    const nextKey = `assign-${item.assignment_id}`
+    const nextKey = `group-${assignmentGroupKey(item)}`
     setSelectedClassKey(nextKey)
     setClassStudentSearch("")
     setView("My Classes & Schedule")
@@ -1307,11 +1411,14 @@ export function AttendanceDashboard() {
     })
     setDrawer(null)
     setStudentDrawerEnrollmentNo(null)
+    studentDrawerTargetRef.current = null
     setStudentDetail(null)
     setSelectedClassKey("")
     setClassRoster(null)
     setConfirmClose(false)
+    setClosingSession(false)
     setWorkspaceError("")
+    overridingRef.current = false
     setOverridingEnrollmentNo(null)
     setResettingEnrollmentNo(null)
     setConfirmResetEnrollmentNo(null)
@@ -1384,6 +1491,10 @@ export function AttendanceDashboard() {
     setChangePasswordFeedback(null)
     try {
       const result = await changeFacultyPassword(currentPassword, newPassword, demoMode)
+      if (result.access_token) {
+        setAccessToken(result.access_token)
+        persistAuth({ accessToken: result.access_token, demoMode, faculty })
+      }
       setCurrentPassword("")
       setNewPassword("")
       setConfirmPassword("")
@@ -1391,8 +1502,11 @@ export function AttendanceDashboard() {
       setToast(result.message)
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
-        signOut("Session expired. Please sign in again.")
-        return
+        const errorText = (err.detail || err.message).toLowerCase()
+        if (!errorText.includes("current password")) {
+          signOut("Session expired. Please sign in again.")
+          return
+        }
       }
       setChangePasswordFeedback({
         tone: "error",
@@ -1482,7 +1596,8 @@ export function AttendanceDashboard() {
   }
 
   async function endSession() {
-    if (!session) return
+    if (!session || closingSession || session.status !== "OPEN") return
+    setClosingSession(true)
     try {
       await closeSession(session.session_token, demoMode)
       const closedTime = new Date().toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" })
@@ -1547,6 +1662,8 @@ export function AttendanceDashboard() {
       } else {
         setToast(err instanceof Error ? err.message : "Could not close session. Try again.")
       }
+    } finally {
+      setClosingSession(false)
     }
   }
 
@@ -1624,7 +1741,8 @@ export function AttendanceDashboard() {
   }
 
   async function handleOverrideStudent(student: Student, nextStatus: AttendanceStatus) {
-    if (!session || overridingEnrollmentNo) return
+    if (!session || overridingEnrollmentNo || overridingRef.current) return
+    overridingRef.current = true
     setOverridingEnrollmentNo(student.enrollment_no)
     try {
       const result = await overrideStudentAttendance(session.session_token, student.enrollment_no, nextStatus, demoMode)
@@ -1686,6 +1804,7 @@ export function AttendanceDashboard() {
         setToast(err instanceof Error ? err.message : "Could not update student attendance.")
       }
     } finally {
+      overridingRef.current = false
       setOverridingEnrollmentNo(null)
     }
   }
@@ -1766,7 +1885,7 @@ export function AttendanceDashboard() {
   }
 
   async function handleDrawerDeviceReset() {
-    if (!studentDetail || drawerResetPending) return
+    if (!studentDetail || drawerResetPending || !studentDetail.student.biometric_enrolled) return
     if (!confirmDrawerDeviceReset) {
       setDrawerResetFeedback(null)
       setConfirmDrawerDeviceReset(true)
@@ -1980,7 +2099,7 @@ export function AttendanceDashboard() {
 
     if (roster.length > 0) {
       rows.push([])
-      rows.push(["Roll No.", "Enrollment No.", "Student Name", "Lab Batch", "Status", "Marked At"])
+      rows.push(["Roll No.", "Enrollment No.", "Student Name", "Lab Batch", "Status", "Marked At", "BLE Verified"])
       for (const student of roster) {
         rows.push([
           String(student.roll_no),
@@ -1989,6 +2108,7 @@ export function AttendanceDashboard() {
           student.lab_batch ?? "Full class",
           student.status,
           formatShortTime(student.marked_at),
+          student.ble_verified ? "Verified" : "—",
         ])
       }
     }
@@ -2338,10 +2458,7 @@ export function AttendanceDashboard() {
                         bleMode={bleMode}
                         onChangeMode={setBleMode}
                         beaconName={bleBeaconName}
-                        onChangeBeaconName={(val) => {
-                          setBleBeaconEdited(true)
-                          setBleBeaconName(val)
-                        }}
+                        onChangeBeaconName={handleBleBeaconNameChange}
                         defaultRoomLabel={defaultBeaconName(primaryAssignment.room_no)}
                         compact
                       />
@@ -2474,10 +2591,10 @@ export function AttendanceDashboard() {
                       <CalendarDays size={17} />
                     </span>
                   </div>
-                  <div className="stat-value">{String(assignmentsList.length).padStart(2, "0")}</div>
+                  <div className="stat-value">{String(groupedAssignments.length).padStart(2, "0")}</div>
                   <div className="stat-note">
-                    <span className="note-accent">{assignmentsList.length} scheduled</span>
-                    <span> · this week</span>
+                    <span className="note-accent">{assignmentsList.length} weekly slots</span>
+                    <span> · across sections</span>
                   </div>
                 </article>
                 <article className="stat-card">
@@ -2515,9 +2632,9 @@ export function AttendanceDashboard() {
                   <div>
                     <div className="section-title-row">
                       <h2>01. Teaching Assignments</h2>
-                      <span className="count-chip">{String(filteredAssignments.length).padStart(2, "0")}</span>
+                      <span className="count-chip">{String(groupedFilteredAssignments.length).padStart(2, "0")}</span>
                     </div>
-                    <p>Your scheduled classes</p>
+                    <p>Grouped by subject, section &amp; batch — select a slot to start</p>
                   </div>
                   <button className="text-button" onClick={() => navigate("My Classes & Schedule")}>
                     View full schedule
@@ -2525,15 +2642,15 @@ export function AttendanceDashboard() {
                   </button>
                 </div>
                 <div className="assignment-grid">
-                  {filteredAssignments.slice(0, 2).map((item) => (
+                  {groupedFilteredAssignments.slice(0, 2).map((group) => (
                     <AssignmentCard
-                      key={item.assignment_id}
-                      item={item}
+                      key={group.key}
+                      group={group}
                       onStart={beginSession}
                       onViewStudents={handleViewStudentsFromCard}
                     />
                   ))}
-                  {filteredAssignments.length === 0 && <p className="empty-inline">No assignments match your search.</p>}
+                  {groupedFilteredAssignments.length === 0 && <p className="empty-inline">No assignments match your search.</p>}
                 </div>
               </section>
 
@@ -2600,9 +2717,9 @@ export function AttendanceDashboard() {
                   <div>
                     <div className="section-title-row">
                       <h2>All teaching assignments</h2>
-                      <span className="count-chip">{String(filteredAssignments.length).padStart(2, "0")}</span>
+                      <span className="count-chip">{String(groupedFilteredAssignments.length).padStart(2, "0")}</span>
                     </div>
-                    <p>Classes assigned to you this semester</p>
+                    <p>Grouped by subject, section &amp; batch — pick a time slot on the card before starting</p>
                   </div>
                   <button
                     type="button"
@@ -2618,23 +2735,20 @@ export function AttendanceDashboard() {
                   bleMode={bleMode}
                   onChangeMode={setBleMode}
                   beaconName={bleBeaconName}
-                  onChangeBeaconName={(val) => {
-                    setBleBeaconEdited(true)
-                    setBleBeaconName(val)
-                  }}
+                  onChangeBeaconName={handleBleBeaconNameChange}
                   defaultRoomLabel={defaultBeaconName(primaryAssignment?.room_no)}
                 />
 
                 <div className="assignment-grid all-assignments">
-                  {filteredAssignments.map((item) => (
+                  {groupedFilteredAssignments.map((group) => (
                     <AssignmentCard
-                      key={item.assignment_id}
-                      item={item}
+                      key={group.key}
+                      group={group}
                       onStart={beginSession}
                       onViewStudents={handleViewStudentsFromCard}
                     />
                   ))}
-                  {filteredAssignments.length === 0 && <p className="empty-inline">No assignments available.</p>}
+                  {groupedFilteredAssignments.length === 0 && <p className="empty-inline">No assignments available.</p>}
                 </div>
               </section>
 
@@ -3189,10 +3303,7 @@ export function AttendanceDashboard() {
                       bleMode={bleMode}
                       onChangeMode={setBleMode}
                       beaconName={bleBeaconName}
-                      onChangeBeaconName={(val) => {
-                        setBleBeaconEdited(true)
-                        setBleBeaconName(val)
-                      }}
+                      onChangeBeaconName={handleBleBeaconNameChange}
                       defaultRoomLabel={defaultBeaconName(primaryAssignment?.room_no)}
                       compact
                     />
@@ -3424,7 +3535,7 @@ export function AttendanceDashboard() {
           className="modal-backdrop"
           role="presentation"
           onMouseDown={(event) => {
-            if (event.target === event.currentTarget) setConfirmClose(false)
+            if (!closingSession && event.target === event.currentTarget) setConfirmClose(false)
           }}
         >
           <section className="confirm-modal" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-description">
@@ -3446,12 +3557,12 @@ export function AttendanceDashboard() {
               <strong>{Math.max(0, totalStudents - presentCount)} students</strong>
             </div>
             <div className="confirm-actions">
-              <button className="button-secondary" onClick={() => setConfirmClose(false)}>
+              <button className="button-secondary" disabled={closingSession} onClick={() => setConfirmClose(false)}>
                 Keep session open
               </button>
-              <button className="button-danger" onClick={endSession}>
+              <button className="button-danger" disabled={closingSession} onClick={() => void endSession()}>
                 <X size={15} />
-                Close session
+                {closingSession ? "Closing..." : "Close session"}
               </button>
             </div>
           </section>
@@ -3728,7 +3839,12 @@ export function AttendanceDashboard() {
                         <button
                           type="button"
                           className="button-secondary drawer-reset-device-btn"
-                          disabled={drawerResetPending}
+                          disabled={drawerResetPending || !studentDetail.student.biometric_enrolled}
+                          title={
+                            studentDetail.student.biometric_enrolled
+                              ? "Reset bound phone passkey"
+                              : "No bound device passkey to reset"
+                          }
                           onClick={() => void handleDrawerDeviceReset()}
                         >
                           <RotateCcw size={13} />

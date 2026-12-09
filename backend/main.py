@@ -1,9 +1,10 @@
-from collections import defaultdict, deque
+from collections import deque
 from contextlib import asynccontextmanager
 import datetime
 import io
 import ipaddress
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -12,6 +13,7 @@ import threading
 import time
 from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
+import warnings
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import bcrypt
@@ -52,10 +54,24 @@ except ImportError:
 ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
 load_dotenv(ENV_PATH)
 
+ALLOWED_JWT_ALGORITHMS = {"HS256", "HS384", "HS512"}
 SECRET_KEY = os.getenv("SECRET_KEY")
 ALGORITHM = os.getenv("ALGORITHM")
 if SECRET_KEY is None or ALGORITHM is None:
     raise RuntimeError("SECRET_KEY or ALGORITHM not found in environment")
+ALGORITHM = ALGORITHM.strip().upper()
+if ALGORITHM not in ALLOWED_JWT_ALGORITHMS:
+    raise ValueError(
+        f"Unsupported JWT ALGORITHM {ALGORITHM!r}; expected one of {sorted(ALLOWED_JWT_ALGORITHMS)}"
+    )
+_app_env = (os.getenv("APP_ENV") or os.getenv("ENVIRONMENT") or "").strip().lower()
+if len(SECRET_KEY.strip()) < 16 and _app_env not in {"dev", "development", "local", "test"}:
+    warnings.warn(
+        "SECRET_KEY is shorter than 16 characters; configure a strong random secret in production.",
+        RuntimeWarning,
+        stacklevel=2,
+    )
+logger = logging.getLogger("smart_presence")
 
 DEFAULT_CORS_ORIGINS = [
     "http://localhost:3000",
@@ -143,7 +159,8 @@ class BleProofPayload(BaseModel):
     device_name: str | None = None
     device_id: str | None = None
     service_uuid: str | None = None
-    rssi: int | None = None
+    rssi: int | None = Field(default=None, ge=-127, le=20)
+    beacon_payload: str | None = Field(default=None, max_length=128)
     supported: bool = True
 
 
@@ -156,107 +173,123 @@ class BiometricMarkRequest(BaseModel):
 
 
 _runtime_tables_ready = False
+_runtime_tables_lock = threading.Lock()
 
 
 def _ensure_runtime_tables(db: psycopg.Connection) -> None:
-    """Create WebAuthn tables and apply idempotent BLE schema updates once per process."""
+    """Create WebAuthn tables and apply idempotent schema updates once per process."""
     global _runtime_tables_ready
     if _runtime_tables_ready:
         return
-    cursor = db.cursor()
-    try:
-        cursor.execute(
-            """
-            CREATE TABLE IF NOT EXISTS student_passkeys (
-                passkey_id SERIAL PRIMARY KEY,
-                enrollment_no varchar(20) NOT NULL REFERENCES students(enrollment_no) ON DELETE CASCADE,
-                credential_id text NOT NULL UNIQUE,
-                public_key bytea NOT NULL,
-                sign_count integer NOT NULL DEFAULT 0,
-                rp_id varchar(255) NOT NULL,
-                device_label varchar(100),
-                created_at timestamptz NOT NULL DEFAULT NOW()
-            );
-            """
-        )
-        cursor.execute(
-            """
-            CREATE TABLE IF NOT EXISTS webauthn_challenges (
-                challenge_id SERIAL PRIMARY KEY,
-                enrollment_no varchar(20) NOT NULL REFERENCES students(enrollment_no) ON DELETE CASCADE,
-                purpose varchar(20) NOT NULL,
-                challenge bytea NOT NULL,
-                rp_id varchar(255) NOT NULL,
-                origin varchar(255) NOT NULL,
-                expires_at timestamptz NOT NULL,
-                used boolean NOT NULL DEFAULT FALSE
-            );
-            """
-        )
-        cursor.execute(
-            """
-            DELETE FROM public.student_passkeys a
-            USING public.student_passkeys b
-            WHERE a.passkey_id < b.passkey_id
-              AND a.enrollment_no = b.enrollment_no
-              AND a.rp_id = b.rp_id;
-            """
-        )
-        cursor.execute(
-            """
-            CREATE UNIQUE INDEX IF NOT EXISTS student_passkeys_one_per_student_rp_idx
-            ON public.student_passkeys (enrollment_no, rp_id);
-            """
-        )
-        cursor.execute(
-            """
-            ALTER TABLE public.attendance_session
-                ADD COLUMN IF NOT EXISTS ble_required boolean NOT NULL DEFAULT FALSE;
-            """
-        )
-        cursor.execute(
-            """
-            ALTER TABLE public.attendance_session
-                ADD COLUMN IF NOT EXISTS ble_strict boolean NOT NULL DEFAULT FALSE;
-            """
-        )
-        cursor.execute(
-            """
-            ALTER TABLE public.attendance_session
-                ADD COLUMN IF NOT EXISTS ble_beacon_name character varying(100);
-            """
-        )
-        cursor.execute(
-            """
-            ALTER TABLE public.attendance_session
-                ADD COLUMN IF NOT EXISTS ble_service_uuid character varying(64);
-            """
-        )
-        cursor.execute(
-            """
-            ALTER TABLE public.attendance
-                ADD COLUMN IF NOT EXISTS ble_verified boolean NOT NULL DEFAULT FALSE;
-            """
-        )
-        cursor.execute(
-            """
-            ALTER TABLE public.attendance
-                ADD COLUMN IF NOT EXISTS ble_device_name character varying(100);
-            """
-        )
-        cursor.execute(
-            """
-            ALTER TABLE public.attendance
-                ADD COLUMN IF NOT EXISTS ble_rssi integer;
-            """
-        )
-        db.commit()
-        _runtime_tables_ready = True
-    except Error:
-        db.rollback()
-        raise
-    finally:
-        cursor.close()
+    with _runtime_tables_lock:
+        if _runtime_tables_ready:
+            return
+        cursor = db.cursor()
+        try:
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS student_passkeys (
+                    passkey_id SERIAL PRIMARY KEY,
+                    enrollment_no varchar(20) NOT NULL REFERENCES students(enrollment_no) ON DELETE CASCADE,
+                    credential_id text NOT NULL UNIQUE,
+                    public_key bytea NOT NULL,
+                    sign_count integer NOT NULL DEFAULT 0,
+                    rp_id varchar(255) NOT NULL,
+                    device_label varchar(100),
+                    created_at timestamptz NOT NULL DEFAULT NOW()
+                );
+                """
+            )
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS webauthn_challenges (
+                    challenge_id SERIAL PRIMARY KEY,
+                    enrollment_no varchar(20) NOT NULL REFERENCES students(enrollment_no) ON DELETE CASCADE,
+                    purpose varchar(20) NOT NULL,
+                    challenge bytea NOT NULL,
+                    rp_id varchar(255) NOT NULL,
+                    origin varchar(255) NOT NULL,
+                    expires_at timestamptz NOT NULL,
+                    used boolean NOT NULL DEFAULT FALSE
+                );
+                """
+            )
+            cursor.execute(
+                """
+                DELETE FROM public.student_passkeys a
+                USING public.student_passkeys b
+                WHERE a.passkey_id < b.passkey_id
+                  AND a.enrollment_no = b.enrollment_no
+                  AND a.rp_id = b.rp_id;
+                """
+            )
+            cursor.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS student_passkeys_one_per_student_rp_idx
+                ON public.student_passkeys (enrollment_no, rp_id);
+                """
+            )
+            cursor.execute(
+                """
+                ALTER TABLE public.attendance_session
+                    ADD COLUMN IF NOT EXISTS ble_required boolean NOT NULL DEFAULT FALSE;
+                """
+            )
+            cursor.execute(
+                """
+                ALTER TABLE public.attendance_session
+                    ADD COLUMN IF NOT EXISTS ble_strict boolean NOT NULL DEFAULT FALSE;
+                """
+            )
+            cursor.execute(
+                """
+                ALTER TABLE public.attendance_session
+                    ADD COLUMN IF NOT EXISTS ble_beacon_name character varying(100);
+                """
+            )
+            cursor.execute(
+                """
+                ALTER TABLE public.attendance_session
+                    ADD COLUMN IF NOT EXISTS ble_service_uuid character varying(64);
+                """
+            )
+            cursor.execute(
+                """
+                ALTER TABLE public.attendance
+                    ADD COLUMN IF NOT EXISTS ble_verified boolean NOT NULL DEFAULT FALSE;
+                """
+            )
+            cursor.execute(
+                """
+                ALTER TABLE public.attendance
+                    ADD COLUMN IF NOT EXISTS ble_device_name character varying(100);
+                """
+            )
+            cursor.execute(
+                """
+                ALTER TABLE public.attendance
+                    ADD COLUMN IF NOT EXISTS ble_rssi integer;
+                """
+            )
+            cursor.execute(
+                """
+                ALTER TABLE public.faculty
+                    ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 1;
+                """
+            )
+            cursor.execute(
+                """
+                ALTER TABLE public.students
+                    ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 1;
+                """
+            )
+            db.commit()
+            _runtime_tables_ready = True
+        except Error:
+            db.rollback()
+            raise
+        finally:
+            cursor.close()
 
 
 def _validate_ble_proximity(
@@ -268,39 +301,51 @@ def _validate_ble_proximity(
     ble_proof: BleProofPayload | None,
 ) -> tuple[bool, str | None, int | None]:
     """Validate BLE proximity proof against session settings and return (verified, device_name, rssi)."""
+    if not ble_required:
+        return False, None, None
+
     verified = bool(ble_proof is not None and ble_proof.verified)
-    if ble_required:
-        if ble_strict and not verified:
-            raise HTTPException(
-                status_code=403,
-                detail="BLE classroom proximity verification is required for this session.",
-            )
-        expected_beacon = (ble_beacon_name or "").strip().lower()
-        if verified and expected_beacon:
-            actual_device = (
-                (ble_proof.device_name or "").strip().lower()
-                if ble_proof is not None
-                else ""
-            )
-            if not actual_device or expected_beacon not in actual_device:
-                raise HTTPException(
-                    status_code=403,
-                    detail="Detected Bluetooth device does not match this classroom's BLE beacon.",
-                )
-        expected_uuid = (ble_service_uuid or "").strip().lower()
-        if verified and expected_uuid:
-            actual_uuid = (
-                (ble_proof.service_uuid or "").strip().lower()
-                if ble_proof is not None
-                else ""
-            )
-            if actual_uuid != expected_uuid:
-                raise HTTPException(
-                    status_code=403,
-                    detail="Detected Bluetooth device does not match this classroom's BLE service.",
-                )
+    if ble_strict and not verified:
+        raise HTTPException(
+            status_code=403,
+            detail="BLE classroom proximity verification is required for this session.",
+        )
     if not verified or ble_proof is None:
         return False, None, None
+
+    expected_beacon = (ble_beacon_name or "").strip().lower()
+    if expected_beacon:
+        actual_device = (ble_proof.device_name or "").strip().lower()
+        matches_beacon = bool(
+            actual_device
+            and (
+                actual_device == expected_beacon
+                or (len(expected_beacon) >= 3 and expected_beacon in actual_device)
+            )
+        )
+        if not matches_beacon:
+            raise HTTPException(
+                status_code=403,
+                detail="Detected Bluetooth device does not match this classroom's BLE beacon.",
+            )
+
+    expected_uuid = (ble_service_uuid or "").strip().lower()
+    if expected_uuid:
+        actual_uuid = (ble_proof.service_uuid or "").strip().lower()
+        if actual_uuid != expected_uuid:
+            raise HTTPException(
+                status_code=403,
+                detail="Detected Bluetooth device does not match this classroom's BLE service.",
+            )
+
+    if ble_proof.beacon_payload is not None:
+        cleaned_payload = ble_proof.beacon_payload.strip()
+        if cleaned_payload and cleaned_payload != "SmartPresence-BLE":
+            raise HTTPException(
+                status_code=403,
+                detail="Detected Bluetooth device returned an invalid Smart Presence beacon payload.",
+            )
+
     device_name = (ble_proof.device_name or "").strip()[:100] or None
     return True, device_name, ble_proof.rssi
 
@@ -430,8 +475,10 @@ def _verify_password(plain_password: str, password_hash: str | None) -> bool:
         return False
 
 
+_RATE_LIMIT_MAX_BUCKETS = 4096
 _rate_limit_lock = threading.Lock()
-_rate_limit_buckets: dict[tuple[str, str], deque[float]] = defaultdict(deque)
+_rate_limit_buckets: dict[tuple[str, str], deque[float]] = {}
+_rate_limit_windows: dict[tuple[str, str], int] = {}
 
 
 def _is_rate_limit_enabled() -> bool:
@@ -440,15 +487,42 @@ def _is_rate_limit_enabled() -> bool:
 
 
 def _get_client_ip(request: Request) -> str:
-    """Extract client IP address from X-Forwarded-For or socket metadata."""
+    """Extract client IP address preferring trusted proxy headers over socket metadata."""
+    cf_connecting_ip = (request.headers.get("cf-connecting-ip") or "").strip()
+    if cf_connecting_ip:
+        return cf_connecting_ip
     forwarded_for = (request.headers.get("x-forwarded-for") or "").strip()
     if forwarded_for:
-        first_ip = forwarded_for.split(",")[0].strip()
-        if first_ip:
-            return first_ip
+        forwarded_parts = [
+            part.strip() for part in forwarded_for.split(",") if part.strip()
+        ]
+        if forwarded_parts:
+            return forwarded_parts[-1]
+    real_ip = (request.headers.get("x-real-ip") or "").strip()
+    if real_ip:
+        return real_ip
     if request.client and request.client.host:
         return request.client.host
     return "unknown"
+
+
+def _sweep_rate_limit_buckets(now: float, default_window: int) -> None:
+    """Prune expired rate-limit buckets and bound total active bucket count."""
+    for k in list(_rate_limit_buckets.keys()):
+        dq = _rate_limit_buckets[k]
+        k_cutoff = now - _rate_limit_windows.get(k, default_window)
+        while dq and dq[0] <= k_cutoff:
+            dq.popleft()
+        if not dq:
+            del _rate_limit_buckets[k]
+            _rate_limit_windows.pop(k, None)
+    while len(_rate_limit_buckets) > _RATE_LIMIT_MAX_BUCKETS:
+        oldest_key = min(
+            _rate_limit_buckets,
+            key=lambda k: _rate_limit_buckets[k][-1] if _rate_limit_buckets[k] else 0.0,
+        )
+        del _rate_limit_buckets[oldest_key]
+        _rate_limit_windows.pop(oldest_key, None)
 
 
 def _check_rate_limit(
@@ -461,14 +535,25 @@ def _check_rate_limit(
     cutoff = now - window_seconds
     bucket_key = (bucket, key)
     with _rate_limit_lock:
-        timestamps = _rate_limit_buckets[bucket_key]
-        while timestamps and timestamps[0] <= cutoff:
-            timestamps.popleft()
-        if len(timestamps) >= limit:
+        timestamps = _rate_limit_buckets.get(bucket_key)
+        if timestamps is not None:
+            while timestamps and timestamps[0] <= cutoff:
+                timestamps.popleft()
+            if not timestamps:
+                del _rate_limit_buckets[bucket_key]
+                _rate_limit_windows.pop(bucket_key, None)
+                timestamps = None
+        if timestamps is not None and len(timestamps) >= limit:
             raise HTTPException(
                 status_code=429,
                 detail="Too many requests. Please wait a moment and try again.",
             )
+        if len(_rate_limit_buckets) > _RATE_LIMIT_MAX_BUCKETS:
+            _sweep_rate_limit_buckets(now, window_seconds)
+        if timestamps is None:
+            timestamps = deque()
+            _rate_limit_buckets[bucket_key] = timestamps
+        _rate_limit_windows[bucket_key] = window_seconds
         timestamps.append(now)
 
 
@@ -479,18 +564,98 @@ def _prune_stale_challenges(cursor: psycopg.Cursor[Any]) -> None:
     )
 
 
+def _create_access_token(
+    role: str, user_id: int | str, token_version: int
+) -> str:
+    """Mint a signed 12-hour JWT embedding role, identity, and token_version (`tv`)."""
+    exp = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=12)
+    if role == "faculty":
+        token_payload: dict[str, Any] = {
+            "faculty_id": int(user_id),
+            "role": "faculty",
+            "tv": int(token_version),
+            "exp": exp,
+        }
+    else:
+        token_payload = {
+            "enrollment_no": str(user_id),
+            "role": "student",
+            "tv": int(token_version),
+            "exp": exp,
+        }
+    return jwt.encode(
+        token_payload,
+        SECRET_KEY,  # type: ignore[arg-type]
+        algorithm=ALGORITHM,  # type: ignore[arg-type]
+    )
+
+
 def jwt_auth(
     authorization: HTTPAuthorizationCredentials = Depends(bearer_verify),
+    db: psycopg.Connection = Depends(get_db),
 ) -> dict[str, Any]:
+    """Decode JWT, verify signature/expiration, and enforce DB-backed token_version revocation."""
     try:
         payload = jwt.decode(
             authorization.credentials,
             SECRET_KEY,  # type: ignore[arg-type]
             algorithms=[ALGORITHM],  # type: ignore[list-item]
         )
-        return payload
     except JWTError:
         raise HTTPException(status_code=401, detail="Unauthorized")
+
+    role = payload.get("role")
+    if role in ("faculty", "student"):
+        _ensure_runtime_tables(db)
+        cursor = db.cursor()
+        try:
+            if role == "faculty":
+                raw_fid = payload.get("faculty_id")
+                if raw_fid is None or isinstance(raw_fid, bool):
+                    raise HTTPException(status_code=401, detail="Unauthorized")
+                try:
+                    fid = int(raw_fid)
+                except (TypeError, ValueError) as exc:
+                    raise HTTPException(status_code=401, detail="Unauthorized") from exc
+                cursor.execute(
+                    "SELECT COALESCE(token_version, 1) FROM faculty WHERE faculty_id = %s;",
+                    (fid,),
+                )
+            else:
+                enrollment_no = payload.get("enrollment_no")
+                if not isinstance(enrollment_no, str) or not enrollment_no.strip():
+                    raise HTTPException(status_code=401, detail="Unauthorized")
+                cursor.execute(
+                    "SELECT COALESCE(token_version, 1) FROM students WHERE enrollment_no = %s;",
+                    (enrollment_no,),
+                )
+            row = cursor.fetchone()
+        finally:
+            cursor.close()
+
+        if row is None:
+            raise HTTPException(status_code=401, detail="Unauthorized")
+
+        db_tv = int(row[0])
+        token_tv = payload.get("tv")
+        if token_tv is None:
+            if db_tv > 1:
+                raise HTTPException(
+                    status_code=401,
+                    detail="Session invalidated. Please sign in again.",
+                )
+        else:
+            try:
+                parsed_tv = int(token_tv) if not isinstance(token_tv, bool) else -1
+            except (TypeError, ValueError):
+                parsed_tv = -1
+            if parsed_tv != db_tv:
+                raise HTTPException(
+                    status_code=401,
+                    detail="Session invalidated. Please sign in again.",
+                )
+
+    return payload
 
 
 def require_faculty(payload: dict[str, Any] = Depends(jwt_auth)) -> dict[str, Any]:
@@ -578,20 +743,25 @@ def login(
     http_request: Request,
     db: psycopg.Connection = Depends(get_db),
 ) -> dict[str, Any]:
+    request.role = request.role.strip().lower()
+    role = request.role
+    login_id = request.login_id.strip()
+    identifier = login_id.lower()
     client_ip = _get_client_ip(http_request)
+    _check_rate_limit("login_ip", client_ip, 60, 60)
     _check_rate_limit(
         "auth_login",
-        f"{client_ip}:{request.role.strip().lower()}",
+        f"{client_ip}:{role}:{identifier}",
         20,
         60,
     )
-    login_id = request.login_id.strip()
-    if request.role == "faculty":
+    _ensure_runtime_tables(db)
+    if role == "faculty":
         cursor = db.cursor()
         try:
             cursor.execute(
                 """
-                SELECT faculty_id, teacher_name, email, password_hash
+                SELECT faculty_id, teacher_name, email, password_hash, COALESCE(token_version, 1)
                 FROM faculty
                 WHERE LOWER(email) = LOWER(%s);
                 """,
@@ -605,15 +775,7 @@ def login(
             raise HTTPException(status_code=401, detail="Invalid email or password")
 
         faculty_id = int(result[0])
-        exp = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(
-            hours=12
-        )
-        token_payload = {"faculty_id": faculty_id, "role": "faculty", "exp": exp}
-        token = jwt.encode(
-            token_payload,
-            SECRET_KEY,  # type: ignore[arg-type]
-            algorithm=ALGORITHM,  # type: ignore[arg-type]
-        )
+        token = _create_access_token("faculty", faculty_id, int(result[4]))
         return {
             "message": "welcome to faculty login page",
             "role": "faculty",
@@ -623,12 +785,12 @@ def login(
             "access_token": token,
         }
 
-    if request.role == "student":
+    if role == "student":
         cursor = db.cursor()
         try:
             cursor.execute(
                 """
-                SELECT enrollment_no, student_name, password_hash
+                SELECT enrollment_no, student_name, password_hash, COALESCE(token_version, 1)
                 FROM students
                 WHERE LOWER(enrollment_no) = LOWER(%s);
                 """,
@@ -643,15 +805,7 @@ def login(
                 status_code=401, detail="Invalid login ID or password"
             )
 
-        exp = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(
-            hours=12
-        )
-        token_payload = {"enrollment_no": result[0], "role": "student", "exp": exp}
-        token = jwt.encode(
-            token_payload,
-            SECRET_KEY,  # type: ignore[arg-type]
-            algorithm=ALGORITHM,  # type: ignore[arg-type]
-        )
+        token = _create_access_token("student", result[0], int(result[3]))
         return {
             "message": "welcome to student login page",
             "role": "student",
@@ -666,11 +820,11 @@ def login(
 _PASSWORD_CHANGE_QUERIES: dict[str, tuple[str, str]] = {
     "faculty": (
         "SELECT password_hash FROM faculty WHERE faculty_id = %s FOR UPDATE;",
-        "UPDATE faculty SET password_hash = %s WHERE faculty_id = %s;",
+        "UPDATE faculty SET password_hash = %s, token_version = COALESCE(token_version, 1) + 1 WHERE faculty_id = %s RETURNING token_version;",
     ),
     "student": (
         "SELECT password_hash FROM students WHERE enrollment_no = %s FOR UPDATE;",
-        "UPDATE students SET password_hash = %s WHERE enrollment_no = %s;",
+        "UPDATE students SET password_hash = %s, token_version = COALESCE(token_version, 1) + 1 WHERE enrollment_no = %s RETURNING token_version;",
     ),
 }
 
@@ -681,7 +835,7 @@ def change_password(
     payload: dict[str, Any] = Depends(jwt_auth),
     db: psycopg.Connection = Depends(get_db),
 ) -> dict[str, str]:
-    """Verify current password and update password hash for the authenticated user."""
+    """Verify current password, update hash, increment token_version, and return fresh JWT."""
     role = payload.get("role")
     if role == "faculty" and payload.get("faculty_id") is not None:
         user_id: int | str = int(payload["faculty_id"])
@@ -692,10 +846,25 @@ def change_password(
 
     _check_rate_limit("auth_change_password", f"{role}:{user_id}", 10, 60)
 
+    if len(body.current_password.encode("utf-8")) > 72:
+        raise HTTPException(
+            status_code=400,
+            detail="Current password is incorrect.",
+        )
+    if not body.new_password.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="New password cannot be blank or whitespace only.",
+        )
     if len(body.new_password) < 8:
         raise HTTPException(
             status_code=400,
             detail="New password must be at least 8 characters long.",
+        )
+    if len(body.new_password.encode("utf-8")) > 72:
+        raise HTTPException(
+            status_code=400,
+            detail="New password must be 72 UTF-8 bytes or fewer.",
         )
     if body.new_password == body.current_password:
         raise HTTPException(
@@ -713,15 +882,21 @@ def change_password(
 
         if not _verify_password(body.current_password, row[0]):
             raise HTTPException(
-                status_code=401, detail="Current password is incorrect."
+                status_code=400, detail="Current password is incorrect."
             )
 
         new_hash = bcrypt.hashpw(
             body.new_password.encode("utf-8"), bcrypt.gensalt()
         ).decode("utf-8")
         cursor.execute(update_sql, (new_hash, user_id))
+        updated_row = cursor.fetchone()
+        new_tv = int(updated_row[0]) if updated_row else 2
         db.commit()
-        return {"message": "Password updated successfully"}
+        new_token = _create_access_token(role, user_id, new_tv)
+        return {
+            "message": "Password updated successfully.",
+            "access_token": new_token,
+        }
     except HTTPException:
         db.rollback()
         raise
@@ -857,24 +1032,30 @@ def get_faculty_class_students(
         if class_row is None:
             raise HTTPException(status_code=404, detail="Class not found")
 
+        subject_id_filter: str | None = None
         lab_batch_filter: str | None = None
         if assignment_id is not None:
             cursor.execute(
                 """
-                SELECT lab_batch
+                SELECT faculty_id, class_id, subject_id, lab_batch
                 FROM teaching_assignment
-                WHERE assignment_id = %s
-                  AND class_id = %s
-                  AND faculty_id = %s;
+                WHERE assignment_id = %s;
                 """,
-                (assignment_id, class_id, faculty_id),
+                (assignment_id,),
             )
             assignment_row = cursor.fetchone()
             if assignment_row is None:
+                raise HTTPException(status_code=404, detail="Assignment not found")
+            if assignment_row[0] != faculty_id:
                 raise HTTPException(
                     status_code=403, detail="not allowed to perform this action"
                 )
-            lab_batch_filter = assignment_row[0]
+            if assignment_row[1] != class_id:
+                raise HTTPException(
+                    status_code=404, detail="Assignment not found for this class"
+                )
+            subject_id_filter = assignment_row[2]
+            lab_batch_filter = assignment_row[3]
         else:
             cursor.execute(
                 """
@@ -921,13 +1102,29 @@ def get_faculty_class_students(
                 JOIN teaching_assignment ta ON ta.assignment_id = s.assignment_id
                 WHERE ta.faculty_id = %s
                   AND ta.class_id = %s
+                  AND (
+                      %s::varchar IS NULL
+                      OR (
+                          ta.subject_id = %s
+                          AND ta.lab_batch IS NOT DISTINCT FROM %s::varchar
+                      )
+                  )
                 GROUP BY a.enrollment_no
             ) att ON att.enrollment_no = st.enrollment_no
             WHERE st.class_id = %s
               AND (%s::varchar IS NULL OR st.lab_batch = %s)
             ORDER BY st.roll_no ASC;
             """,
-            (faculty_id, class_id, class_id, lab_batch_filter, lab_batch_filter),
+            (
+                faculty_id,
+                class_id,
+                subject_id_filter,
+                subject_id_filter,
+                lab_batch_filter,
+                class_id,
+                lab_batch_filter,
+                lab_batch_filter,
+            ),
         )
         rows = cursor.fetchall()
         students = []
@@ -1581,7 +1778,7 @@ def get_session_roster(
                 "class_id": int(row[3]),
                 "lab_batch": row[4],
                 "status": row[5],
-                "marked_at": _format_hhmm(row[6]),
+                "marked_at": _format_ampm(row[6]),
                 "ble_verified": bool(row[7]),
                 "ble_device_name": row[8],
                 "ble_rssi": int(row[9]) if row[9] is not None else None,
@@ -1604,6 +1801,7 @@ def override_session_attendance(
     db: psycopg.Connection = Depends(get_db),
 ) -> dict[str, Any]:
     """Allow the session owner faculty to manually set a student's attendance status."""
+    _ensure_runtime_tables(db)
     enrollment_no = request.enrollment_no.strip()
     if not enrollment_no:
         raise HTTPException(status_code=404, detail="Student not found")
@@ -1653,22 +1851,46 @@ def override_session_attendance(
             )
 
         marked_time = _now_in_app_tz().time()
-        cursor.execute(
-            """
-            INSERT INTO attendance (session_id, enrollment_no, status, marked_at)
-            VALUES (%s, %s, %s, %s)
-            ON CONFLICT (session_id, enrollment_no)
-            DO UPDATE SET status = EXCLUDED.status, marked_at = EXCLUDED.marked_at;
-            """,
-            (session_id, student_enrollment_no, request.status, marked_time),
-        )
+        if request.status == "ABSENT":
+            cursor.execute(
+                """
+                INSERT INTO attendance (
+                    session_id,
+                    enrollment_no,
+                    status,
+                    marked_at,
+                    ble_verified,
+                    ble_device_name,
+                    ble_rssi
+                )
+                VALUES (%s, %s, %s, %s, FALSE, NULL, NULL)
+                ON CONFLICT (session_id, enrollment_no)
+                DO UPDATE SET
+                    status = EXCLUDED.status,
+                    marked_at = EXCLUDED.marked_at,
+                    ble_verified = FALSE,
+                    ble_device_name = NULL,
+                    ble_rssi = NULL;
+                """,
+                (session_id, student_enrollment_no, request.status, marked_time),
+            )
+        else:
+            cursor.execute(
+                """
+                INSERT INTO attendance (session_id, enrollment_no, status, marked_at)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (session_id, enrollment_no)
+                DO UPDATE SET status = EXCLUDED.status, marked_at = EXCLUDED.marked_at;
+                """,
+                (session_id, student_enrollment_no, request.status, marked_time),
+            )
         db.commit()
 
         return {
             "message": "Attendance updated",
             "enrollment_no": student_enrollment_no,
             "status": request.status,
-            "marked_at": _format_hhmm(marked_time),
+            "marked_at": _format_ampm(marked_time),
         }
     except Error:
         db.rollback()
@@ -2330,7 +2552,7 @@ def attendance_mark(
         return {
             "message": "Attendance marked",
             "subject": f"{subject_id} · {subject_name}",
-            "marked_at": marked_time.strftime("%I:%M %p"),
+            "marked_at": _format_ampm(marked_time),
             "ble_verified": ble_verified,
         }
     except UniqueViolation:
@@ -2606,7 +2828,6 @@ def get_student_dashboard(
             SELECT
                 a.attendance_id,
                 s.session_id,
-                s.session_token,
                 ta.subject_id,
                 sub.subject_name,
                 f.teacher_name,
@@ -2615,7 +2836,8 @@ def get_student_dashboard(
                 s.session_date,
                 s.started_at,
                 a.marked_at,
-                a.status
+                a.status,
+                COALESCE(a.ble_verified, FALSE)
             FROM attendance a
             JOIN attendance_session s ON s.session_id = a.session_id
             JOIN teaching_assignment ta ON ta.assignment_id = s.assignment_id
@@ -2631,16 +2853,16 @@ def get_student_dashboard(
             {
                 "attendance_id": int(row[0]),
                 "session_id": int(row[1]),
-                "session_token": row[2],
-                "subject_id": row[3],
-                "subject_name": row[4],
-                "teacher_name": row[5],
-                "room_no": row[6],
-                "lab_batch": row[7],
-                "session_date": str(row[8]),
-                "started_at": _format_hhmm(row[9]),
-                "marked_at": _format_ampm(row[10]),
-                "status": row[11],
+                "subject_id": row[2],
+                "subject_name": row[3],
+                "teacher_name": row[4],
+                "room_no": row[5],
+                "lab_batch": row[6],
+                "session_date": str(row[7]),
+                "started_at": _format_hhmm(row[8]),
+                "marked_at": _format_ampm(row[9]),
+                "status": row[10],
+                "ble_verified": bool(row[11]),
             }
             for row in cursor.fetchall()
         ]

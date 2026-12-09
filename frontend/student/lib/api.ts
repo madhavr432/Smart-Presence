@@ -59,6 +59,7 @@ export interface BleProof {
   device_name?: string
   device_id?: string
   service_uuid?: string
+  beacon_payload?: string | null
   rssi?: number
   supported: boolean
 }
@@ -127,6 +128,7 @@ export interface EnrollBiometricResponse {
 }
 
 export interface SubjectItem {
+  assignment_id?: number
   subject_id: string
   subject_name: string
   teacher_name: string
@@ -136,6 +138,7 @@ export interface SubjectItem {
   end_time: string
   lab_batch: string | null
   attended: number
+  missed?: number
   total: number
   percentage?: number
   status?: SubjectStatus
@@ -173,12 +176,18 @@ export interface SessionBleRequirements {
 }
 
 export interface HistoryItem {
+  attendance_id?: number
   session_id: string | number
   subject_id: string
   subject_name: string
+  teacher_name?: string | null
+  room_no?: string | null
+  lab_batch?: string | null
+  started_at?: string | null
   session_date: string
   marked_at: string | null
   status: AttendanceStatus
+  ble_verified?: boolean
 }
 
 export interface StudentDashboardData {
@@ -384,6 +393,8 @@ export async function fetchStudentDashboard(
     ? raw.subjects.map((item) => {
         const attended = Number(item.attended ?? 0)
         const total = Number(item.total ?? 0)
+        const missed =
+          typeof item.missed === "number" ? Number(item.missed) : Math.max(0, total - attended)
         const percentage =
           typeof item.percentage === "number"
             ? Math.round(item.percentage)
@@ -402,6 +413,7 @@ export async function fetchStudentDashboard(
           ...item,
           lab_batch: item.lab_batch ?? null,
           attended,
+          missed,
           total,
           percentage,
           status,
@@ -412,6 +424,11 @@ export async function fetchStudentDashboard(
   const history: HistoryItem[] = Array.isArray(raw.history)
     ? raw.history.map((item) => ({
         ...item,
+        teacher_name: item.teacher_name ?? null,
+        room_no: item.room_no ?? null,
+        lab_batch: item.lab_batch ?? null,
+        started_at: item.started_at ?? null,
+        ble_verified: Boolean(item.ble_verified),
         marked_at:
           typeof item.marked_at === "string" && item.marked_at.trim() && item.marked_at.trim() !== "—"
             ? item.marked_at.trim()
@@ -906,11 +923,14 @@ export async function changeStudentPassword(
   newPassword: string,
   accessToken: string,
   demoMode: boolean
-): Promise<{ message: string }> {
+): Promise<{ message: string; access_token?: string }> {
   if (demoMode) {
     await new Promise((resolve) => setTimeout(resolve, 350))
     if (!currentPassword || !newPassword) {
       throw new ApiError("Current and new password are required.", 400)
+    }
+    if (currentPassword !== "student123") {
+      throw new ApiError("Current password is incorrect.", 401)
     }
     if (newPassword.length < 8) {
       throw new ApiError("New password must be at least 8 characters.", 400)
@@ -942,7 +962,7 @@ export async function changeStudentPassword(
 
   const payload =
     body && typeof body === "object" && !Array.isArray(body)
-      ? (body as { message?: unknown })
+      ? (body as { message?: unknown; access_token?: unknown })
       : null
 
   return {
@@ -950,6 +970,10 @@ export async function changeStudentPassword(
       payload && typeof payload.message === "string" && payload.message.trim()
         ? payload.message.trim()
         : "Password updated successfully.",
+    access_token:
+      payload && typeof payload.access_token === "string" && payload.access_token.trim()
+        ? payload.access_token.trim()
+        : undefined,
   }
 }
 
@@ -967,6 +991,7 @@ export async function scanBleProximity(options: {
       verified: true,
       device_name: expectedName || "SmartPresence-Laptop",
       service_uuid: expectedServiceUuid || undefined,
+      beacon_payload: "SmartPresence-BLE",
       rssi: -54,
       supported: true,
     }
@@ -1030,20 +1055,37 @@ export async function scanBleProximity(options: {
     )
   }
 
+  let beaconPayload: string | null = null
   if (expectedServiceUuid && device.gatt) {
     let server: WebBluetoothGattServer | null = null
+    let payloadMismatchError: Error | null = null
     try {
       server = await device.gatt.connect()
       const service = await server.getPrimaryService(expectedServiceUuid)
       try {
         const characteristic = await service.getCharacteristic(BLE_BEACON_CHAR_UUID)
         if (typeof characteristic.readValue === "function") {
-          await characteristic.readValue()
+          const dataView = await characteristic.readValue()
+          const bytes = new Uint8Array(dataView.buffer, dataView.byteOffset, dataView.byteLength)
+          const decoded = new TextDecoder("utf-8").decode(bytes).replace(/\0+$/, "").trim()
+          if (decoded !== "SmartPresence-BLE") {
+            payloadMismatchError = new Error(
+              "Connected Bluetooth device did not return a valid Smart Presence beacon payload."
+            )
+          } else {
+            beaconPayload = decoded
+          }
         }
       } catch {
         // Optional characteristic read: primary service verification already succeeded
       }
-    } catch {
+      if (payloadMismatchError) {
+        throw payloadMismatchError
+      }
+    } catch (caught) {
+      if (caught === payloadMismatchError && payloadMismatchError) {
+        throw payloadMismatchError
+      }
       throw new Error(
         "Could not verify the Smart Presence BLE service on that device. Move closer to the instructor's laptop and retry."
       )
@@ -1063,6 +1105,7 @@ export async function scanBleProximity(options: {
     device_name: device.name || expectedName || "Smart Presence Laptop",
     device_id: device.id,
     service_uuid: expectedServiceUuid || undefined,
+    beacon_payload: beaconPayload,
     rssi,
     supported: true,
   }
@@ -1109,7 +1152,10 @@ export async function markAttendance(
     payload.credential = biometricProof.credential
   }
   if (bleProof) {
-    payload.ble_proof = bleProof
+    payload.ble_proof = {
+      ...bleProof,
+      beacon_payload: bleProof.beacon_payload ?? null,
+    }
   }
   let requestBody: string | undefined
   if (Object.keys(payload).length > 0) {

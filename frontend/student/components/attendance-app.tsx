@@ -63,6 +63,130 @@ import {
 
 type View = "Home" | "Scan QR" | "History" | "Profile"
 
+interface SubjectAttendanceSummary {
+  subject_id: string
+  subject_name: string
+  attended: number
+  missed: number
+  total: number
+  percentage: number
+  teachers: string[]
+  slotsCount: number
+  sessions: HistoryItem[]
+  goalHint: string
+  goalTone: "healthy" | "warning" | "neutral"
+}
+
+function buildSubjectAttendanceSummaries(
+  subjects: SubjectItem[],
+  history: HistoryItem[]
+): SubjectAttendanceSummary[] {
+  const historyBySubject = new Map<string, HistoryItem[]>()
+  for (const row of history) {
+    const key = row.subject_id.trim()
+    const bucket = historyBySubject.get(key)
+    if (bucket) {
+      bucket.push(row)
+    } else {
+      historyBySubject.set(key, [row])
+    }
+  }
+
+  const buckets = new Map<
+    string,
+    {
+      subject_id: string
+      subject_name: string
+      attended: number
+      missed: number
+      total: number
+      teachers: Set<string>
+      slotsCount: number
+    }
+  >()
+
+  for (const item of subjects) {
+    const key = item.subject_id.trim()
+    const attended = Number(item.attended ?? 0)
+    const total = Number(item.total ?? 0)
+    const missed = typeof item.missed === "number" ? Number(item.missed) : Math.max(0, total - attended)
+    const existing = buckets.get(key)
+    if (existing) {
+      existing.attended += attended
+      existing.missed += missed
+      existing.total += total
+      existing.slotsCount += 1
+      if (item.teacher_name?.trim()) existing.teachers.add(item.teacher_name.trim())
+    } else {
+      const teachers = new Set<string>()
+      if (item.teacher_name?.trim()) teachers.add(item.teacher_name.trim())
+      buckets.set(key, {
+        subject_id: key,
+        subject_name: item.subject_name,
+        attended,
+        missed,
+        total,
+        teachers,
+        slotsCount: 1,
+      })
+    }
+  }
+
+  for (const row of history) {
+    const key = row.subject_id.trim()
+    if (!buckets.has(key)) {
+      const subjectRows = historyBySubject.get(key) ?? []
+      const attended = subjectRows.filter((entry) => entry.status === "PRESENT").length
+      const missed = subjectRows.filter((entry) => entry.status === "ABSENT").length
+      const teachers = new Set<string>()
+      if (row.teacher_name?.trim()) teachers.add(row.teacher_name.trim())
+      buckets.set(key, {
+        subject_id: key,
+        subject_name: row.subject_name,
+        attended,
+        missed,
+        total: attended + missed,
+        teachers,
+        slotsCount: 0,
+      })
+    }
+  }
+
+  return Array.from(buckets.values()).map((entry) => {
+    const percentage = entry.total > 0 ? Math.round((entry.attended / entry.total) * 100) : 0
+    let goalHint = "No sessions recorded yet"
+    let goalTone: "healthy" | "warning" | "neutral" = "neutral"
+    if (entry.total > 0) {
+      if (4 * entry.attended < 3 * entry.total) {
+        const needed = Math.max(1, 3 * entry.total - 4 * entry.attended)
+        goalHint = `Attend ${needed} more ${needed === 1 ? "class" : "classes"} to reach 75%`
+        goalTone = "warning"
+      } else {
+        const buffer = Math.max(0, Math.floor((4 * entry.attended - 3 * entry.total) / 3))
+        goalHint =
+          buffer > 0
+            ? `Safe · Can miss ${buffer} ${buffer === 1 ? "class" : "classes"} & stay ≥75%`
+            : "On 75% border · Attend next class"
+        goalTone = "healthy"
+      }
+    }
+
+    return {
+      subject_id: entry.subject_id,
+      subject_name: entry.subject_name,
+      attended: entry.attended,
+      missed: entry.missed,
+      total: entry.total,
+      percentage,
+      teachers: Array.from(entry.teachers),
+      slotsCount: entry.slotsCount,
+      sessions: historyBySubject.get(entry.subject_id) ?? [],
+      goalHint,
+      goalTone,
+    }
+  })
+}
+
 const STORAGE_TOKEN_KEY = "sp_student_token"
 const STORAGE_DEMO_KEY = "sp_student_demo_mode"
 const DEFAULT_DEMO_MODE = process.env.NEXT_PUBLIC_DEMO_MODE === "true"
@@ -173,6 +297,18 @@ function formatSessionDate(value: string): string {
   })
 }
 
+function formatPasskeyDate(value: string): string {
+  const trimmed = value.trim()
+  if (!trimmed) return ""
+  const parsed = new Date(trimmed)
+  if (Number.isNaN(parsed.getTime())) return trimmed
+  return parsed.toLocaleDateString("en-US", {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+  })
+}
+
 function StatusPill({ status }: { status: SubjectStatus }) {
   return (
     <span className={`status-pill ${status.toLowerCase()}`}>
@@ -185,13 +321,16 @@ function StatusPill({ status }: { status: SubjectStatus }) {
 function Header({
   view,
   student,
+  demoMode,
   onNavigate,
 }: {
   view: View
   student: StudentProfile
+  demoMode: boolean
   onNavigate: (view: View) => void
 }) {
   const classLabel = [student.branch, student.section].filter(Boolean).join("-") || `Class ${student.class_id}`
+  const fullBatchLabel = student.lab_batch ? `${classLabel} · Batch ${student.lab_batch}` : classLabel
   return (
     <header className="topbar">
       <div className="topbar-inner">
@@ -202,15 +341,21 @@ function Header({
           <span>Smart Presence</span>
         </button>
         <div className="topbar-right">
-          <span className="batch-chip">
+          <span className={`mobile-mode-pill${demoMode ? " is-demo" : ""}`}>
+            <i />
+            {demoMode ? "DEMO" : "LIVE"}
+          </span>
+          <span className="batch-chip" title={fullBatchLabel}>
             <span className="batch-dot" />
-            {classLabel}
-            {student.lab_batch ? (
-              <>
-                {" "}
-                <i /> Batch {student.lab_batch}
-              </>
-            ) : null}
+            <span className="batch-chip-text">
+              {classLabel}
+              {student.lab_batch ? (
+                <>
+                  {" "}
+                  <i /> Batch {student.lab_batch}
+                </>
+              ) : null}
+            </span>
           </span>
           <button className="avatar" onClick={() => onNavigate("Profile")} aria-label="Open student profile">
             {getInitials(student.student_name)}
@@ -411,18 +556,25 @@ function LoginScreen({
 function HomeDashboard({
   dashboard,
   onNavigate,
+  onInspectSubject,
 }: {
   dashboard: StudentDashboardData
   onNavigate: (view: View) => void
+  onInspectSubject: (subjectId: string) => void
 }) {
   const [reminderVisible, setReminderVisible] = useState(true)
   const [scheduleFilter, setScheduleFilter] = useState<"auto" | "today" | "all">("auto")
+  const [expandedSubjectId, setExpandedSubjectId] = useState<string | null>(null)
   const [bleSupported, setBleSupported] = useState<boolean | null>(null)
   const [nowMinutes, setNowMinutes] = useState(() => {
     const now = new Date()
     return now.getHours() * 60 + now.getMinutes()
   })
-  const { student, active_session: activeSession, subjects } = dashboard
+  const { student, active_session: activeSession, subjects, history } = dashboard
+  const subjectSummaries = useMemo(
+    () => buildSubjectAttendanceSummaries(subjects, history),
+    [subjects, history]
+  )
   const todayWeekday = getTodayWeekdayName()
   const todaySubjects = useMemo(
     () => subjects.filter((subject) => isSubjectToday(subject.class_day, todayWeekday)),
@@ -447,10 +599,11 @@ function HomeDashboard({
   const missed = dashboard.total_missed
   const classLabel = [student.branch, student.section].filter(Boolean).join("-") || `Class ${student.class_id}`
 
+  const below75 = total > 0 && 4 * attended < 3 * total
   const classesNeededFor90 =
-    total > 0 && overallPct < 90 ? Math.max(1, Math.ceil((0.9 * total - attended) / 0.1)) : 0
+    total > 0 && 10 * attended < 9 * total ? Math.max(1, 9 * total - 10 * attended) : 0
   const classesNeededFor75 =
-    total > 0 && overallPct < 75 ? Math.max(1, Math.ceil((0.75 * total - attended) / 0.25)) : 0
+    below75 ? Math.max(1, 3 * total - 4 * attended) : 0
 
   const stats = [
     {
@@ -459,7 +612,7 @@ function HomeDashboard({
       note:
         total === 0
           ? "No sessions yet"
-          : overallPct >= 75
+          : !below75
             ? "On track this term"
             : "Below 75% target",
       icon: Activity,
@@ -615,12 +768,12 @@ function HomeDashboard({
           <span>
             <strong>75%</strong> Minimum Target
           </span>
-          <span className="target-percent">
+          <span className={`target-percent${below75 ? " warning" : ""}`}>
             {overallPct}% <ArrowUpRight size={13} />
           </span>
         </div>
         <div className="target-track">
-          <span style={{ width: `${overallPct}%` }} />
+          <span className={below75 ? "warning" : ""} style={{ width: `${overallPct}%` }} />
           <i style={{ left: "75%" }} />
         </div>
         <div className="target-foot">
@@ -628,7 +781,7 @@ function HomeDashboard({
           <span>
             {total === 0
               ? "Attendance target tracking begins after your first recorded class."
-              : overallPct >= 75
+              : !below75
                 ? "Attendance stays healthy above 75%"
                 : "Attend upcoming classes to reach 75%"}
           </span>
@@ -639,7 +792,7 @@ function HomeDashboard({
       <section className="schedule-section">
         <SectionHeading
           number="01"
-          title={activeScheduleTab === "today" ? "Today's Schedule" : "All Subjects"}
+          title={activeScheduleTab === "today" ? "Today's Schedule" : "Weekly Timetable"}
           trailing={
             <button className="small-action" onClick={() => onNavigate("History")}>
               History <ChevronRight size={13} />
@@ -663,7 +816,7 @@ function HomeDashboard({
             className={activeScheduleTab === "all" ? "selected" : ""}
             onClick={() => setScheduleFilter("all")}
           >
-            All Subjects
+            All Slots
           </button>
         </div>
         {activeScheduleTab === "all" && !hasClassesToday && subjects.length > 0 && (
@@ -732,6 +885,146 @@ function HomeDashboard({
         )}
       </section>
 
+      <section className="schedule-section" aria-label="Subject-wise detailed attendance">
+        <SectionHeading
+          number="02"
+          title="Subject-Wise Attendance"
+          trailing={
+            <button className="small-action" onClick={() => onNavigate("History")}>
+              All logs <ChevronRight size={13} />
+            </button>
+          }
+        />
+        {subjectSummaries.length > 0 ? (
+          <div className="subject-breakdown-list">
+            {subjectSummaries.map((summary) => {
+              const isExpanded = expandedSubjectId === summary.subject_id
+              const barWidth = Math.min(100, Math.max(0, summary.percentage))
+              const recentSessions = summary.sessions.slice(0, 5)
+              return (
+                <article className="subject-detail-card" key={summary.subject_id}>
+                  <div className="subject-detail-top">
+                    <div className="subject-detail-badges">
+                      <span className="subject-code">{summary.subject_id}</span>
+                      {summary.slotsCount > 0 && (
+                        <span className="room-label">
+                          {summary.slotsCount} {summary.slotsCount === 1 ? "slot/wk" : "slots/wk"}
+                        </span>
+                      )}
+                    </div>
+                    <span className={`subject-pct-pill ${summary.goalTone}`}>
+                      {summary.total > 0 ? `${summary.percentage}%` : "—"}
+                    </span>
+                  </div>
+                  <div className="subject-detail-title">
+                    <strong>{summary.subject_name}</strong>
+                    {summary.teachers.length > 0 && <small>{summary.teachers.join(" · ")}</small>}
+                  </div>
+                  <div className="subject-metrics-row">
+                    <span>
+                      <strong>{summary.attended}</strong> Present
+                    </span>
+                    <span>
+                      <strong>{summary.missed}</strong> Missed
+                    </span>
+                    <span>
+                      <strong>{summary.total}</strong> Conducted
+                    </span>
+                  </div>
+                  <div className="subject-progress-track" aria-label={`${summary.percentage}% attendance`}>
+                    <span className={summary.goalTone} style={{ width: `${barWidth}%` }} />
+                    <i style={{ left: "75%" }} title="75% minimum target" />
+                  </div>
+                  <div className="subject-detail-foot">
+                    <small className={`subject-goal-note ${summary.goalTone}`}>{summary.goalHint}</small>
+                    <div className="subject-detail-actions">
+                      {summary.sessions.length > 0 && (
+                        <button
+                          type="button"
+                          className="subject-mini-btn"
+                          aria-expanded={isExpanded}
+                          onClick={() =>
+                            setExpandedSubjectId(isExpanded ? null : summary.subject_id)
+                          }
+                        >
+                          {isExpanded ? (
+                            <>
+                              Hide sessions <ChevronUp size={12} />
+                            </>
+                          ) : (
+                            <>
+                              Sessions ({summary.sessions.length}) <ChevronDown size={12} />
+                            </>
+                          )}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="subject-mini-btn primary"
+                        onClick={() => onInspectSubject(summary.subject_id)}
+                      >
+                        Full log <ChevronRight size={12} />
+                      </button>
+                    </div>
+                  </div>
+                  {isExpanded && recentSessions.length > 0 && (
+                    <div className="subject-inline-sessions">
+                      {recentSessions.map((sessionRow) => {
+                        const dateLabel = formatSessionDate(sessionRow.session_date)
+                        const timeMeta = sessionRow.marked_at
+                          ? `Marked ${sessionRow.marked_at}`
+                          : sessionRow.started_at
+                            ? `Class ${sessionRow.started_at}`
+                            : "Not marked"
+                        return (
+                          <div
+                            className="subject-inline-row"
+                            key={`${sessionRow.session_id}-${sessionRow.session_date}-${sessionRow.marked_at ?? ""}`}
+                          >
+                            <div className="subject-inline-meta">
+                              <strong>{dateLabel}</strong>
+                              <small>
+                                {timeMeta}
+                                {sessionRow.room_no ? ` · ${sessionRow.room_no}` : ""}
+                                {sessionRow.lab_batch ? ` · ${sessionRow.lab_batch}` : ""}
+                              </small>
+                            </div>
+                            <div className="subject-inline-badges">
+                              {sessionRow.ble_verified && (
+                                <span className="ble-mini-badge">
+                                  <Bluetooth size={9} /> BLE
+                                </span>
+                              )}
+                              <StatusPill status={sessionRow.status} />
+                            </div>
+                          </div>
+                        )
+                      })}
+                      {summary.sessions.length > recentSessions.length && (
+                        <button
+                          type="button"
+                          className="subject-more-link"
+                          onClick={() => onInspectSubject(summary.subject_id)}
+                        >
+                          View all {summary.sessions.length} sessions in History →
+                        </button>
+                      )}
+                      {summary.sessions.length < summary.total && (
+                        <small className="subject-history-truncation">
+                          Showing latest {summary.sessions.length} of {summary.total} sessions
+                        </small>
+                      )}
+                    </div>
+                  )}
+                </article>
+              )
+            })}
+          </div>
+        ) : (
+          <p className="empty-state">Subject attendance breakdown will appear once subjects are loaded.</p>
+        )}
+      </section>
+
       {reminderVisible && (
         <aside className="reminder-card">
           <span className="reminder-icon">
@@ -742,9 +1035,9 @@ function HomeDashboard({
             <br />
             {total === 0
               ? "Attendance target tracking begins after your first recorded class."
-              : overallPct < 75 && classesNeededFor75 > 0
+              : below75 && classesNeededFor75 > 0
                 ? `Attend ${classesNeededFor75} more consecutive ${classesNeededFor75 === 1 ? "class" : "classes"} to reach the 75% target.`
-                : overallPct < 90 && classesNeededFor90 > 0
+                : 10 * attended < 9 * total && classesNeededFor90 > 0
                   ? `You need ${classesNeededFor90} more attended ${classesNeededFor90 === 1 ? "class" : "classes"} to reach a 90% goal.`
                   : "You are above 90% attendance — keep up the strong streak."}
           </p>
@@ -881,6 +1174,7 @@ function Scanner({
   const rafRef = useRef<number | null>(null)
   const mountedRef = useRef(true)
   const requestIdRef = useRef(0)
+  const requirementsReqIdRef = useRef(0)
   const flashTimeoutRef = useRef<number | null>(null)
   const lastScanAtRef = useRef(0)
   const tokenRef = useRef(token)
@@ -1029,10 +1323,31 @@ function Scanner({
         setScanNotice("")
         setResult(response)
         if (response.status === 200) {
+          const nextReqs: SessionBleRequirements = scannedRequirementsRef.current
+            ? { ...scannedRequirementsRef.current, already_marked: true }
+            : {
+                session_id: activeSession?.session_id ?? "",
+                subject_id: activeSession?.subject_id ?? "",
+                subject_name: activeSession?.subject_name ?? response.subject,
+                room_no: activeSession?.room_no ?? "",
+                lab_batch: activeSession?.lab_batch ?? null,
+                ble_required: Boolean(activeSession?.ble_required),
+                ble_strict: Boolean(activeSession?.ble_strict),
+                ble_beacon_name: activeSession?.ble_beacon_name ?? null,
+                ble_service_uuid: activeSession?.ble_service_uuid ?? null,
+                already_marked: true,
+              }
+          scannedRequirementsRef.current = nextReqs
+          setScannedRequirements(nextReqs)
           clearBiometricProof()
           clearBleProof()
           await onAttendanceMarked()
         } else if (response.status === 409) {
+          if (scannedRequirementsRef.current) {
+            const nextReqs = { ...scannedRequirementsRef.current, already_marked: true }
+            scannedRequirementsRef.current = nextReqs
+            setScannedRequirements(nextReqs)
+          }
           clearBiometricProof()
         } else if (response.status === 403) {
           if (/ble|bluetooth|beacon|proximity/i.test(response.message)) {
@@ -1061,6 +1376,7 @@ function Scanner({
     },
     [
       accessToken,
+      activeSession,
       clearBiometricProof,
       clearBleProof,
       demoMode,
@@ -1093,6 +1409,9 @@ function Scanner({
       }, 1600)
 
       if (demoMode) {
+        requirementsReqIdRef.current += 1
+        requirementsLoadingRef.current = false
+        setRequirementsLoading(false)
         if (proximityRef.current && biometricRef.current) {
           setScanNotice("QR scanned — submitting attendance…")
           void submitToken(trimmed)
@@ -1108,12 +1427,15 @@ function Scanner({
         return
       }
 
+      const reqId = ++requirementsReqIdRef.current
       requirementsLoadingRef.current = true
       setRequirementsLoading(true)
       setScanNotice("QR scanned — checking session requirements…")
       try {
         const reqs = await fetchSessionRequirements(trimmed, accessToken, false)
-        if (!mountedRef.current || tokenRef.current.trim() !== trimmed) return
+        if (!mountedRef.current || reqId !== requirementsReqIdRef.current || tokenRef.current.trim() !== trimmed) {
+          return
+        }
 
         scannedRequirementsRef.current = reqs
         setScannedRequirements(reqs)
@@ -1151,7 +1473,9 @@ function Scanner({
           setScanNotice("QR scanned — confirm biometrics below to verify automatically")
         }
       } catch (caught) {
-        if (!mountedRef.current || tokenRef.current.trim() !== trimmed) return
+        if (!mountedRef.current || reqId !== requirementsReqIdRef.current || tokenRef.current.trim() !== trimmed) {
+          return
+        }
         if (caught instanceof ApiError && caught.status === 401) {
           onSessionExpired()
           return
@@ -1161,7 +1485,7 @@ function Scanner({
         setScanNotice("")
         setError(caught instanceof Error ? caught.message : "Unable to verify QR session requirements.")
       } finally {
-        if (mountedRef.current) {
+        if (mountedRef.current && reqId === requirementsReqIdRef.current) {
           requirementsLoadingRef.current = false
           setRequirementsLoading(false)
         }
@@ -1309,10 +1633,15 @@ function Scanner({
     }
   }, [demoMode, handleDecodedToken, stopCamera])
 
+  const startCameraRef = useRef(startCamera)
+  startCameraRef.current = startCamera
+  const stopCameraRef = useRef(stopCamera)
+  stopCameraRef.current = stopCamera
+
   useEffect(() => {
     mountedRef.current = true
     if (!demoMode) {
-      void startCamera()
+      void startCameraRef.current()
     }
     return () => {
       mountedRef.current = false
@@ -1320,9 +1649,9 @@ function Scanner({
         window.clearTimeout(flashTimeoutRef.current)
         flashTimeoutRef.current = null
       }
-      stopCamera("idle")
+      stopCameraRef.current("idle")
     }
-  }, [demoMode, startCamera, stopCamera])
+  }, [demoMode])
 
   async function handleScanBleProximity() {
     if (bleBusy || loading) return
@@ -1373,6 +1702,18 @@ function Scanner({
           setBleProof(optionalProof)
           setProximity(true)
           setBleNotice("Web Bluetooth unavailable on this browser — optional for this session.")
+
+          const pendingToken = tokenRef.current.trim()
+          if (
+            pendingToken &&
+            !requirementsLoadingRef.current &&
+            !scannedRequirementsRef.current?.already_marked &&
+            biometricRef.current &&
+            (demoMode || biometricProofRef.current)
+          ) {
+            setBleBusy(false)
+            await submitToken(pendingToken)
+          }
           return
         }
 
@@ -1549,6 +1890,18 @@ function Scanner({
         return
       }
       clearBiometricProof()
+      if (caught instanceof ApiError && caught.status === 400) {
+        try {
+          await onPasskeyChanged()
+        } catch (refreshCaught) {
+          if (!mountedRef.current) return
+          if (refreshCaught instanceof ApiError && refreshCaught.status === 401) {
+            onSessionExpired()
+            return
+          }
+        }
+        if (!mountedRef.current) return
+      }
       setError(caught instanceof Error ? caught.message : "Biometric confirmation failed.")
     } finally {
       if (mountedRef.current) {
@@ -1560,7 +1913,7 @@ function Scanner({
   async function handlePhotoUpload(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0]
     event.target.value = ""
-    if (!file || photoDecoding || loading) return
+    if (!file || photoDecoding || loading || requirementsLoading) return
 
     const canvas = canvasRef.current
     if (!canvas) {
@@ -1683,7 +2036,7 @@ function Scanner({
             onClick={() => {
               photoInputRef.current?.click()
             }}
-            disabled={photoDecoding || loading}
+            disabled={photoDecoding || loading || requirementsLoading}
           >
             <ImageUp size={14} />
             {photoDecoding ? "Decoding…" : "Scan from Photo"}
@@ -1692,7 +2045,6 @@ function Scanner({
             ref={photoInputRef}
             type="file"
             accept="image/*"
-            capture="environment"
             className="sr-only"
             aria-label="Upload or take a photo of the classroom QR code"
             onChange={(event) => {
@@ -1778,6 +2130,7 @@ function Scanner({
             type="button"
             className="camera-toggle-btn"
             onClick={() => {
+              requirementsReqIdRef.current += 1
               tokenRef.current = ""
               setToken("")
               scannedRequirementsRef.current = null
@@ -2091,31 +2444,45 @@ function Scanner({
   )
 }
 
-function History({ subjects, history }: { subjects: SubjectItem[]; history: HistoryItem[] }) {
+function History({
+  subjects,
+  history,
+  selectedSubject,
+  onSelectSubject,
+}: {
+  subjects: SubjectItem[]
+  history: HistoryItem[]
+  selectedSubject: string
+  onSelectSubject: (subjectId: string) => void
+}) {
   const [status, setStatus] = useState<"All" | AttendanceStatus>("All")
-  const [subject, setSubject] = useState("All subjects")
 
-  const subjectOptions = useMemo(() => {
-    const map = new Map<string, string>()
-    for (const item of subjects) {
-      map.set(item.subject_id, item.subject_name)
-    }
-    for (const item of history) {
-      if (!map.has(item.subject_id)) {
-        map.set(item.subject_id, item.subject_name)
-      }
-    }
-    return Array.from(map.entries())
-  }, [subjects, history])
+  const subjectSummaries = useMemo(
+    () => buildSubjectAttendanceSummaries(subjects, history),
+    [subjects, history]
+  )
+
+  const trimmedSelected = selectedSubject.trim()
+  const activeSubjectFilter =
+    trimmedSelected &&
+    trimmedSelected !== "All subjects" &&
+    subjectSummaries.some((item) => item.subject_id === trimmedSelected)
+      ? trimmedSelected
+      : "All subjects"
+
+  const selectedSummary = useMemo(
+    () => subjectSummaries.find((item) => item.subject_id === activeSubjectFilter) ?? null,
+    [subjectSummaries, activeSubjectFilter]
+  )
 
   const rows = useMemo(
     () =>
       history.filter(
         (row) =>
           (status === "All" || row.status === status) &&
-          (subject === "All subjects" || row.subject_id === subject)
+          (activeSubjectFilter === "All subjects" || row.subject_id.trim() === activeSubjectFilter)
       ),
-    [history, status, subject]
+    [history, status, activeSubjectFilter]
   )
 
   const groups = rows.reduce<Record<string, HistoryItem[]>>((all, row) => {
@@ -2126,16 +2493,89 @@ function History({ subjects, history }: { subjects: SubjectItem[]; history: Hist
   return (
     <div className="page-view">
       <SectionHeading number="01" title="Attendance History" />
-      <p className="page-description">Your recent class check-ins, all in one place.</p>
+      <p className="page-description">Subject-wise summary and session-by-session check-in records.</p>
+
+      {subjectSummaries.length > 0 && (
+        <div className="history-subject-strip" role="group" aria-label="Filter attendance by subject">
+          <button
+            type="button"
+            className={`history-subject-chip ${activeSubjectFilter === "All subjects" ? "is-active" : ""}`}
+            onClick={() => onSelectSubject("All subjects")}
+          >
+            <div className="history-chip-head">
+              <strong>All</strong>
+              <span>{history.length}</span>
+            </div>
+            <small>All subjects</small>
+          </button>
+          {subjectSummaries.map((item) => (
+            <button
+              type="button"
+              key={item.subject_id}
+              className={`history-subject-chip ${activeSubjectFilter === item.subject_id ? "is-active" : ""}`}
+              onClick={() => onSelectSubject(item.subject_id)}
+            >
+              <div className="history-chip-head">
+                <strong>{item.subject_id}</strong>
+                <span className={item.goalTone}>{item.total > 0 ? `${item.percentage}%` : "—"}</span>
+              </div>
+              <small>{item.attended}/{item.total} present</small>
+            </button>
+          ))}
+        </div>
+      )}
+
+      {selectedSummary && (
+        <section className="history-subject-summary" aria-label={`${selectedSummary.subject_name} summary`}>
+          <div className="subject-detail-top">
+            <div className="subject-detail-badges">
+              <span className="subject-code">{selectedSummary.subject_id}</span>
+              <strong style={{ fontSize: "12px" }}>{selectedSummary.subject_name}</strong>
+            </div>
+            <span className={`subject-pct-pill ${selectedSummary.goalTone}`}>
+              {selectedSummary.total > 0 ? `${selectedSummary.percentage}%` : "—"}
+            </span>
+          </div>
+          <div className="subject-metrics-row">
+            <span>
+              <strong>{selectedSummary.attended}</strong> Present
+            </span>
+            <span>
+              <strong>{selectedSummary.missed}</strong> Missed
+            </span>
+            <span>
+              <strong>{selectedSummary.total}</strong> Total
+            </span>
+          </div>
+          <div className="subject-progress-track">
+            <span
+              className={selectedSummary.goalTone}
+              style={{ width: `${Math.min(100, Math.max(0, selectedSummary.percentage))}%` }}
+            />
+            <i style={{ left: "75%" }} />
+          </div>
+          <small className={`subject-goal-note ${selectedSummary.goalTone}`}>{selectedSummary.goalHint}</small>
+          {selectedSummary.sessions.length < selectedSummary.total && (
+            <small className="subject-history-truncation">
+              Showing latest {selectedSummary.sessions.length} of {selectedSummary.total} sessions
+            </small>
+          )}
+        </section>
+      )}
+
       <div className="history-filter">
         <label className="sr-only" htmlFor="subject-filter">
           Filter by subject
         </label>
-        <select id="subject-filter" value={subject} onChange={(event) => setSubject(event.target.value)}>
+        <select
+          id="subject-filter"
+          value={activeSubjectFilter}
+          onChange={(event) => onSelectSubject(event.target.value)}
+        >
           <option value="All subjects">All subjects</option>
-          {subjectOptions.map(([id, name]) => (
-            <option key={id} value={id}>
-              {id} · {name}
+          {subjectSummaries.map((item) => (
+            <option key={item.subject_id} value={item.subject_id}>
+              {item.subject_id} · {item.subject_name} ({item.attended}/{item.total})
             </option>
           ))}
         </select>
@@ -2181,9 +2621,18 @@ function History({ subjects, history }: { subjects: SubjectItem[]; history: Hist
                     <strong>{row.subject_name}</strong>
                     <small>
                       {row.subject_id} · {rowDate} · {markText}
+                      {row.room_no ? ` · ${row.room_no}` : ""}
+                      {row.lab_batch ? ` · ${row.lab_batch}` : ""}
                     </small>
                   </span>
-                  <StatusPill status={row.status} />
+                  <div className="subject-inline-badges">
+                    {row.ble_verified && (
+                      <span className="ble-mini-badge">
+                        <Bluetooth size={9} /> BLE
+                      </span>
+                    )}
+                    <StatusPill status={row.status} />
+                  </div>
                 </article>
               )
             })}
@@ -2200,6 +2649,7 @@ function Profile({
   accessToken,
   demoMode,
   onPasskeyChanged,
+  onTokenRotated,
   onSessionExpired,
   onSignOut,
 }: {
@@ -2207,6 +2657,7 @@ function Profile({
   accessToken: string
   demoMode: boolean
   onPasskeyChanged: () => Promise<void>
+  onTokenRotated: (nextToken: string) => void
   onSessionExpired: () => void
   onSignOut: () => void
 }) {
@@ -2280,6 +2731,9 @@ function Profile({
     setPasswordBusy(true)
     try {
       const response = await changeStudentPassword(currentPassword, newPassword, accessToken, demoMode)
+      if (response.access_token) {
+        onTokenRotated(response.access_token)
+      }
       setCurrentPassword("")
       setNewPassword("")
       setConfirmPassword("")
@@ -2373,7 +2827,7 @@ function Profile({
                     <div className="passkey-item-info">
                       <strong>{passkey.device_label || "Registered Device"}</strong>
                       <small>
-                        {passkey.created_at ? `Bound ${passkey.created_at}` : "Active passkey"}
+                        {passkey.created_at ? `Bound ${formatPasskeyDate(passkey.created_at)}` : "Active passkey"}
                         {passkey.rp_id ? ` · ${passkey.rp_id}` : ""}
                       </small>
                     </div>
@@ -2441,7 +2895,15 @@ function Profile({
           className="password-toggle-head"
           aria-expanded={passwordOpen}
           onClick={() => {
-            setPasswordOpen((open) => !open)
+            setPasswordOpen((open) => {
+              const nextOpen = !open
+              if (!nextOpen) {
+                setCurrentPassword("")
+                setNewPassword("")
+                setConfirmPassword("")
+              }
+              return nextOpen
+            })
             setPasswordNotice("")
             setPasswordError("")
           }}
@@ -2544,6 +3006,7 @@ export function AttendanceApp() {
   const [hydrated, setHydrated] = useState(false)
   const [authenticated, setAuthenticated] = useState(false)
   const [activeView, setActiveView] = useState<View>("Home")
+  const [historySubject, setHistorySubject] = useState<string>("All subjects")
   const [accessToken, setAccessToken] = useState("")
   const [demoMode, setDemoMode] = useState(DEFAULT_DEMO_MODE)
   const [dashboard, setDashboard] = useState<StudentDashboardData | null>(null)
@@ -2630,6 +3093,7 @@ export function AttendanceApp() {
     setAccessToken(session.access_token)
     setDashboard(data)
     setAuthenticated(true)
+    setHistorySubject("All subjects")
     setActiveView("Home")
   }
 
@@ -2647,13 +3111,32 @@ export function AttendanceApp() {
     setDemoMode(DEFAULT_DEMO_MODE)
     setRestoreError("")
     setSessionNotice("")
+    setHistorySubject("All subjects")
     setActiveView("Home")
   }, [])
+
+  function inspectSubjectHistory(subjectId: string) {
+    setHistorySubject(subjectId.trim() || "All subjects")
+    navigate("History")
+  }
 
   const handleSessionExpired = useCallback(() => {
     signOut()
     setSessionNotice("Your session expired. Please sign in again.")
   }, [signOut])
+
+  const handlePasskeyChanged = useCallback(async () => {
+    await refreshDashboard(accessToken, demoMode)
+  }, [accessToken, demoMode, refreshDashboard])
+
+  const handleAttendanceMarked = useCallback(async () => {
+    await refreshDashboard(accessToken, demoMode)
+  }, [accessToken, demoMode, refreshDashboard])
+
+  const handleTokenRotated = useCallback((nextToken: string) => {
+    window.sessionStorage.setItem(STORAGE_TOKEN_KEY, nextToken)
+    setAccessToken(nextToken)
+  }, [])
 
   if (!hydrated) {
     return (
@@ -2675,35 +3158,41 @@ export function AttendanceApp() {
     <div className="app-shell">
       {authenticated && dashboard ? (
         <>
-          <Header view={activeView} student={dashboard.student} onNavigate={navigate} />
+          <Header view={activeView} student={dashboard.student} demoMode={demoMode} onNavigate={navigate} />
           <main className="main-content">
-            {activeView === "Home" && <HomeDashboard dashboard={dashboard} onNavigate={navigate} />}
+            {activeView === "Home" && (
+              <HomeDashboard
+                dashboard={dashboard}
+                onNavigate={navigate}
+                onInspectSubject={inspectSubjectHistory}
+              />
+            )}
             {activeView === "Scan QR" && (
               <Scanner
                 accessToken={accessToken}
                 demoMode={demoMode}
                 biometricEnrolled={Boolean(dashboard.student.biometric_enrolled)}
                 activeSession={dashboard.active_session}
-                onPasskeyChanged={async () => {
-                  await refreshDashboard(accessToken, demoMode)
-                }}
-                onAttendanceMarked={async () => {
-                  await refreshDashboard(accessToken, demoMode)
-                }}
+                onPasskeyChanged={handlePasskeyChanged}
+                onAttendanceMarked={handleAttendanceMarked}
                 onSessionExpired={handleSessionExpired}
               />
             )}
             {activeView === "History" && (
-              <History subjects={dashboard.subjects} history={dashboard.history} />
+              <History
+                subjects={dashboard.subjects}
+                history={dashboard.history}
+                selectedSubject={historySubject}
+                onSelectSubject={setHistorySubject}
+              />
             )}
             {activeView === "Profile" && (
               <Profile
                 student={dashboard.student}
                 accessToken={accessToken}
                 demoMode={demoMode}
-                onPasskeyChanged={async () => {
-                  await refreshDashboard(accessToken, demoMode)
-                }}
+                onPasskeyChanged={handlePasskeyChanged}
+                onTokenRotated={handleTokenRotated}
                 onSessionExpired={handleSessionExpired}
                 onSignOut={signOut}
               />
@@ -2723,7 +3212,7 @@ export function AttendanceApp() {
               </button>
             ))}
           </nav>
-          <span className="mode-chip">
+          <span className={`mode-chip${demoMode ? " is-demo" : ""}`}>
             <i />
             {demoMode ? "DEMO MODE" : "LIVE"}
           </span>

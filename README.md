@@ -76,10 +76,10 @@ Defined in `database/schema.sql`, the PostgreSQL schema includes:
 
 | Table | Description |
 |---|---|
-| `faculty` | Faculty accounts (`faculty_id`, `teacher_name`, `email`, `password_hash`) |
+| `faculty` | Faculty accounts (`faculty_id`, `teacher_name`, `email`, `password_hash`, `token_version`) |
 | `subjects` | Course subjects (`subject_id`, `subject_name`) |
 | `classes` | Class sections (`class_id`, `branch`, `section`) |
-| `students` | Student records (`enrollment_no`, `student_name`, `roll_no`, `class_id`, `lab_batch`, `password_hash`) |
+| `students` | Student records (`enrollment_no`, `student_name`, `roll_no`, `class_id`, `lab_batch`, `password_hash`, `token_version`) |
 | `teaching_assignment` | Links faculty, classes, subjects, schedules, rooms, and optional `lab_batch` |
 | `attendance_session` | Session metadata (`session_id`, `assignment_id`, `session_token`, `session_date`, `started_at`, `closed_at`, `status`, `ble_required`, `ble_strict`, `ble_beacon_name`, `ble_service_uuid`) |
 | `attendance` | Attendance records (`attendance_id`, `session_id`, `enrollment_no`, `status`, `marked_at`, `ble_verified`, `ble_device_name`, `ble_rssi`) |
@@ -180,7 +180,7 @@ DB_PASSWORD=your_database_password
 # DATABASE_URL=postgresql://user:password@host:5432/smart_presence
 # APP_TIMEZONE=Asia/Kolkata
 # CORS_ORIGINS=http://localhost:3000,http://localhost:3001
-# CORS_ORIGIN_REGEX=^https://.*\.vercel\.app$
+# CORS_ORIGIN_REGEX=^https://smart-presence-.*\.vercel\.app$
 # WEBAUTHN_ORIGIN=https://smart-presence-gwjf.vercel.app
 # WEBAUTHN_RP_ID=smart-presence-gwjf.vercel.app
 # REQUIRE_BIOMETRIC_ATTENDANCE=true
@@ -188,6 +188,9 @@ DB_PASSWORD=your_database_password
 ```
 
 Use your own local values and never commit `.env` to version control.
+
+- `RATE_LIMIT_ENABLED` defaults to `true`, enforcing in-memory sliding-window limits on `/auth/login` (`60/60s` per client IP and `20/60s` per `ip:role:login_id`), `/auth/change-password` (`10/60s`), biometric options (`20/60s` and `30/60s`), and `/student/attendance/mark` (`30/60s`). Set `RATE_LIMIT_ENABLED=false` only when running automated test suites.
+- Client IP detection behind reverse proxies checks `CF-Connecting-IP` first, then the rightmost entry in `X-Forwarded-For` (appended by trusted reverse proxies such as Render to prevent client-header spoofing), then `X-Real-IP`, and finally the direct socket address.
 
 ### 5. Set Up the Database
 

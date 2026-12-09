@@ -2,8 +2,6 @@
 -- PostgreSQL database dump
 --
 
-\restrict u92HazasxOpXMg7ZAsHSY5TnHThxDlngNTs26INpKzqBXd6wjnu5U1Aim0oQur7
-
 -- Dumped from database version 18.6
 -- Dumped by pg_dump version 18.6
 
@@ -164,7 +162,8 @@ CREATE TABLE public.faculty (
     faculty_id integer NOT NULL,
     teacher_name character varying(100) NOT NULL,
     email character varying(50),
-    password_hash text
+    password_hash text,
+    token_version integer NOT NULL DEFAULT 1
 );
 
 
@@ -206,7 +205,8 @@ CREATE TABLE public.students (
     roll_no integer NOT NULL,
     class_id integer NOT NULL,
     lab_batch character varying(50),
-    password_hash text
+    password_hash text,
+    token_version integer NOT NULL DEFAULT 1
 );
 
 
@@ -502,6 +502,4 @@ CREATE TABLE IF NOT EXISTS public.webauthn_challenges (
     expires_at timestamptz NOT NULL,
     used boolean NOT NULL DEFAULT FALSE
 );
-
-\unrestrict u92HazasxOpXMg7ZAsHSY5TnHThxDlngNTs26INpKzqBXd6wjnu5U1Aim0oQur7
 

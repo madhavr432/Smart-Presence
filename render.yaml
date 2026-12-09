@@ -23,7 +23,9 @@ services:
           name: smart-presence-db
           property: connectionString
       - key: PGSSLMODE
-        value: prefer
+        value: require
+      - key: APP_TIMEZONE
+        value: Asia/Kolkata
       - key: CORS_ORIGINS
         sync: false
       - key: CORS_ORIGIN_REGEX

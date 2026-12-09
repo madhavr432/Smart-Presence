@@ -694,6 +694,7 @@ export async function loginFaculty(email: string, password: string, demoMode = i
 
 export type ChangePasswordResult = {
   message: string
+  access_token?: string
 }
 
 export async function changeFacultyPassword(
@@ -714,8 +715,17 @@ export async function changeFacultyPassword(
     }),
   })
 
+  const token =
+    typeof raw.access_token === "string" && raw.access_token.trim()
+      ? raw.access_token.trim()
+      : undefined
+  if (token) {
+    accessToken = token
+  }
+
   return {
     message: typeof raw.message === "string" && raw.message.trim() ? raw.message : "Password updated successfully",
+    ...(token ? { access_token: token } : {}),
   }
 }
 
@@ -938,6 +948,18 @@ export async function fetchClassStudents(
         ? assignments.find((item) => item.assignment_id === assignmentId)
         : null
     const batchFilter = matchingAssignment?.lab_batch ?? null
+    const matchingAssignmentIds = matchingAssignment
+      ? new Set(
+          assignments
+            .filter(
+              (item) =>
+                item.class_id === matchingAssignment.class_id &&
+                item.subject_id === matchingAssignment.subject_id &&
+                (item.lab_batch ?? null) === (matchingAssignment.lab_batch ?? null),
+            )
+            .map((item) => item.assignment_id),
+        )
+      : null
 
     const filteredSeeds = batchFilter
       ? classGroup.students.filter((student) => student.lab_batch === batchFilter)
@@ -945,11 +967,18 @@ export async function fetchClassStudents(
 
     const students: ClassStudentSummary[] = filteredSeeds.map((seed) => {
       const dayWiseAll = buildDemoDayWiseRecords(seed)
-      const dayWise = matchingAssignment
-        ? dayWiseAll.filter((record) => record.assignment_id === matchingAssignment.assignment_id)
-        : dayWiseAll
-      const effectiveRecords = dayWise.length > 0 ? dayWise : dayWiseAll
-      const { summary } = summarizeDayWise(effectiveRecords)
+      const dayWise =
+        assignmentId !== undefined && assignmentId !== null
+          ? matchingAssignment
+            ? dayWiseAll.filter(
+                (record) =>
+                  matchingAssignmentIds?.has(record.assignment_id) ||
+                  (record.subject_id === matchingAssignment.subject_id &&
+                    (record.lab_batch ?? null) === (matchingAssignment.lab_batch ?? null)),
+              )
+            : []
+          : dayWiseAll
+      const { summary } = summarizeDayWise(dayWise)
       const isReset = demoResetEnrollments.has(seed.enrollment_no.toUpperCase())
       const enrolled = seed.initial_enrolled && !isReset
 
